@@ -207,8 +207,10 @@ async function watch(once = false) {
     do {
       try {
         await collector.poll();
+        const config = readConfig();
+        await store.pruneInactiveSubscriptions(config);
         await titles.refresh(await store.subscribed());
-        await deliverNotifications(store, readConfig());
+        await deliverNotifications(store, config);
       } catch (error) {
         log(`collector: ${String(error)}`);
       }

@@ -1,10 +1,12 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { HOME } from "../src/core/paths";
 import {
   applyEvent,
   endsWithQuestion,
   filterSessions,
   groupInbox,
+  groupSessions,
   inboxSection,
   toTitle,
   waitingCount,
@@ -169,4 +171,168 @@ test("all-session filters preserve running discovery and allow subscription/stat
   assert.deepEqual(ids("needs_input"), ["waiting", "unsubscribed-waiting"]);
   assert.deepEqual(ids("done"), ["done"]);
   assert.deepEqual(filterSessions([], "subscribed"), []);
+});
+
+test("groupSessions groups 12+ sessions across projects, disambiguates basenames, and places empty-cwd last when updatedAt is 0", () => {
+  const make = (
+    sessionId: string,
+    extra: Partial<Session> & Pick<Session, "agent" | "cwd" | "updatedAt">,
+  ): Session => ({
+    ...run([ev("started", { agent: extra.agent, sessionId, cwd: extra.cwd, at: extra.updatedAt || 1 })]),
+    status: "ready",
+    attention: null,
+    subscribed: false,
+    handledAt: null,
+    ...extra,
+  });
+
+  const sessions: Session[] = [
+    // Empty cwd with updatedAt 0 (e.g. cloud-only session) -> should sort last even behind another 0-timestamp project
+    make("cloud-1", { agent: "claude", cwd: "", updatedAt: 0, subscribed: true }),
+    // Project 1: ~/work/web (collides on basename "web" with ~/labs/web; also has trailing slashes)
+    make("w1", { agent: "claude", cwd: `${HOME}/work/web/`, updatedAt: 500, status: "needs_input", subscribed: true }),
+    make("w2", { agent: "codex", cwd: `${HOME}/work/web`, updatedAt: 900, status: "running", subscribed: true }),
+    make("w3", {
+      agent: "claude",
+      cwd: `${HOME}/work/web///`,
+      updatedAt: 700,
+      status: "needs_input",
+      subscribed: false,
+    }),
+    make("w4", {
+      agent: "codex",
+      cwd: `${HOME}/work/web`,
+      updatedAt: 600,
+      status: "needs_input",
+      subscribed: true,
+      handledAt: 650,
+    }),
+    // Project 2: ~/labs/web (same basename "web")
+    make("lw1", { agent: "codex", cwd: `${HOME}/labs/web`, updatedAt: 400 }),
+    make("lw2", { agent: "claude", cwd: `${HOME}/labs/web/`, updatedAt: 450 }),
+    // Project 3: ~/work/api (unique basename "api", 2 waiting subscribed unhandled)
+    make("a1", { agent: "claude", cwd: `${HOME}/work/api`, updatedAt: 1200, status: "needs_input", subscribed: true }),
+    make("a2", { agent: "codex", cwd: `${HOME}/work/api/`, updatedAt: 1100, status: "needs_input", subscribed: true }),
+    make("a3", { agent: "codex", cwd: `${HOME}/work/api`, updatedAt: 1000, status: "done", subscribed: true }),
+    // Project 4: /opt/infra (unique basename "infra", updatedAt 0 to verify No Project still goes after it)
+    make("i1", { agent: "claude", cwd: "/opt/infra", updatedAt: 0 }),
+    make("i2", { agent: "t3code", cwd: "/opt/infra/", updatedAt: 0 }),
+  ];
+
+  const byProject = groupSessions(sessions, "project");
+  assert.deepEqual(
+    byProject.map((g) => ({ title: g.title, subtitle: g.subtitle, ids: g.sessions.map((s) => s.sessionId) })),
+    [
+      { title: "api", subtitle: "3 · 2 waiting", ids: ["a1", "a2", "a3"] },
+      { title: "~/work/web", subtitle: "4 · 1 waiting", ids: ["w2", "w3", "w4", "w1"] },
+      { title: "~/labs/web", subtitle: "2", ids: ["lw2", "lw1"] },
+      { title: "infra", subtitle: "2", ids: ["i1", "i2"] },
+      { title: "No Project", subtitle: "1", ids: ["cloud-1"] },
+    ],
+  );
+
+  // When No Project has positive updatedAt, it sorts by max updatedAt like any other group
+  const activeNoProject = groupSessions(
+    [...sessions, make("scratch-1", { agent: "codex", cwd: "", updatedAt: 1500 })],
+    "project",
+  );
+  assert.equal(activeNoProject[0].title, "No Project");
+  assert.deepEqual(
+    activeNoProject[0].sessions.map((s) => s.sessionId),
+    ["scratch-1", "cloud-1"],
+  );
+
+  // Group by agent
+  const byAgent = groupSessions(sessions, "agent");
+  assert.deepEqual(
+    byAgent.map((g) => ({ title: g.title, subtitle: g.subtitle, top: g.sessions[0].sessionId })),
+    [
+      { title: "Claude", subtitle: "6 · 2 waiting", top: "a1" },
+      { title: "Codex", subtitle: "5 · 1 waiting", top: "a2" },
+      { title: "T3code", subtitle: "1", top: "i2" },
+    ],
+  );
+
+  // Flat ("none") grouping uses fallbackTitle and sorts by updatedAt descending
+  const flat = groupSessions(sessions, "none", "Subscribed");
+  assert.equal(flat.length, 1);
+  assert.equal(flat[0].title, "Subscribed");
+  assert.equal(flat[0].subtitle, "12 · 3 waiting");
+  assert.equal(flat[0].sessions[0].sessionId, "a1");
+  assert.equal(groupSessions(sessions, "none")[0].title, "All Sessions");
+
+  // Empty input produces no empty groups
+  assert.deepEqual(groupSessions([], "project"), []);
+  assert.deepEqual(groupSessions([], "agent"), []);
+  assert.deepEqual(groupSessions([], "none"), []);
+});
+
+test("applyEvent supports autoSubscribe modes while respecting manual unsubscribe and transcript sources", () => {
+  // "off" or omitted leaves new sessions unsubscribed
+  const offStart = applyEvent(undefined, ev("started", { at: 100 }), { autoSubscribe: "off" })!;
+  assert.equal(offStart.next.subscribed, false);
+  const offPrompt = applyEvent(offStart.next, ev("progress", { at: 200 }), { autoSubscribe: "off" })!;
+  assert.equal(offPrompt.next.subscribed, false);
+
+  // "session_start" subscribes immediately on started
+  const onStart = applyEvent(undefined, ev("started", { at: 100 }), { autoSubscribe: "session_start" })!;
+  assert.equal(onStart.next.subscribed, true);
+  assert.equal(onStart.next.subscribedAt, 100);
+  assert.equal(onStart.next.subscriptionOrigin, "auto");
+  assert.equal(onStart.next.handledAt, null);
+
+  // "first_message" skips bare started, then subscribes on progress
+  const fmStart = applyEvent(undefined, ev("started", { at: 100 }), { autoSubscribe: "first_message" })!;
+  assert.equal(fmStart.next.subscribed, false);
+  const fmPrompt = applyEvent(fmStart.next, ev("progress", { title: "Ship feature", at: 250 }), {
+    autoSubscribe: "first_message",
+  })!;
+  assert.equal(fmPrompt.next.subscribed, true);
+  assert.equal(fmPrompt.next.subscribedAt, 250);
+  assert.equal(fmPrompt.next.subscriptionOrigin, "auto");
+
+  // First-event needs_input under auto-subscribe notifies immediately
+  const immediateAsk = applyEvent(
+    undefined,
+    ev("needs_input", { attention: "permission", requestIds: ["req-1"], at: 300 }),
+    { autoSubscribe: "first_message" },
+  )!;
+  assert.equal(immediateAsk.next.subscribed, true);
+  assert.equal(immediateAsk.notify, true);
+
+  // Manual unsubscribe is never overridden by subsequent events
+  const manuallyUnsubscribed: Session = {
+    ...fmPrompt.next,
+    subscribed: false,
+    subscriptionOrigin: "manual_unsubscribed",
+  };
+  for (const mode of ["first_message", "session_start"] as const) {
+    const afterPrompt = applyEvent(manuallyUnsubscribed, ev("progress", { at: 400 }), { autoSubscribe: mode })!;
+    assert.equal(afterPrompt.next.subscribed, false);
+    assert.equal(afterPrompt.next.subscriptionOrigin, "manual_unsubscribed");
+    const afterAsk = applyEvent(afterPrompt.next, ev("needs_input", { at: 500 }), { autoSubscribe: mode })!;
+    assert.equal(afterAsk.next.subscribed, false);
+    assert.equal(afterAsk.notify, false);
+  }
+
+  // Transcript events, snapshots, and ended events never auto-subscribe
+  const transcriptEv = applyEvent(undefined, ev("progress", { source: "transcript", at: 100 }), {
+    autoSubscribe: "session_start",
+  })!;
+  assert.equal(transcriptEv.next.subscribed, false);
+
+  const endedEv = applyEvent(undefined, ev("ended", { at: 100 }), { autoSubscribe: "session_start" })!;
+  assert.equal(endedEv.next.subscribed, false);
+
+  const snapshotEv = applyEvent(
+    undefined,
+    ev("snapshot", {
+      source: "transcript",
+      at: 100,
+      snapshotComplete: true,
+      snapshot: { phase: "ready", at: 100, source: "transcript", pending: [], resolved: [] },
+    }),
+    { autoSubscribe: "session_start" },
+  )!;
+  assert.equal(snapshotEv.next.subscribed, false);
 });

@@ -24,39 +24,39 @@ flowchart LR
     D --> E[Respond and keep working]
 ```
 
-- **Find your sessions.** Search by title, project, or session ID. Subscribe to a past conversation or the one in your current window.
+- **Find your sessions.** Browse by project, agent, or recent activity, or search by title, project, and session ID. Subscribe to a past conversation, the one in your current window, or new local sessions automatically.
 - **See what needs you.** Check session status in the subscription list and menu bar, with system notifications for requests that need attention.
-- **Return to the right context.** Focus a desktop conversation, terminal tab, or tmux pane. If an exact match is unavailable, get a recovery option.
+- **Return to the right context.** Focus a desktop conversation, terminal tab, or tmux pane straight from Raycast or a notification click. If an exact match is unavailable, get a recovery option.
 - **Search conversations when you choose.** Full-text indexing is off by default. Enable it to search user and agent messages locally.
 
 ## Quick start
 
 Requires **macOS, Raycast**, and an existing Claude Code or Codex setup. Clickable notifications also require `terminal-notifier`.
 
-Agent Inbox is not yet published in the Raycast Store. Once approved, install **Agent Inbox** from Raycast's **Store** command. For now, follow [source installation](docs/setup.md#install-from-source).
+Install **Agent Inbox** from the [Raycast Store](https://www.raycast.com/silencerichard/agent-inbox) (or search for **Agent Inbox** in Raycast's **Store** command). For local development, follow [source installation](docs/setup.md#install-from-source).
 
 After installing the extension:
 
 1. Search for **Agent Inbox** in Raycast. Open **All Sessions → Actions (⌘K) → Connect an Agent** and connect Claude Code or Codex. For Codex, approve the new hooks with `/hooks` in the client.
-2. From your agent window, invoke Raycast and run **Subscribe to Current Conversation**. Or open **All Sessions**, select a session, and press ⌘Return.
-3. Open **Subscriptions** to see its status and press Return to jump back. Sessions with monitoring support notify you about new requests; importing historical state does not send old notifications.
+2. From your agent window, invoke Raycast and run **Subscribe to Current Conversation**. Or open **All Sessions**, select a session, and press ⌘Return (or enable **Auto-Subscribe New Sessions** in preferences).
+3. Open **Subscriptions** to see its status and press Return (or click a notification) to jump back. Sessions with monitoring support notify you about new requests; importing historical state does not send old notifications.
 
-The interface and notifications use English. Open **Actions → Open Extension Preferences** for terminal, notification, and full-text search options.
+The interface and notifications use English. Open **Actions → Open Extension Preferences** for terminal, notification, subscription lifecycle, and full-text search options.
 
 Connecting an agent installs local hooks and a user background collector, backing up existing configuration before editing it. See the [setup guide](docs/setup.md) for permissions, clickable notifications, data locations, and removal instructions.
 
 ## Everyday use
 
-| Raycast command                   | Purpose                                                     | Shortcuts                                                  |
-| --------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------- |
-| Subscribe to Current Conversation | Subscribe to the focused conversation                       | Assign a global hotkey in Raycast Preferences → Extensions |
-| All Sessions                      | Search and filter sessions; subscribe to the current window | ↵ jump back · ⌘↵ subscribe · ⌘I details                    |
-| Subscriptions                     | Act on the sessions you follow                              | ↵ jump back · ⌘↵ unsubscribe · ⌘D mark handled             |
-| Session Menu Bar                  | Show subscribed sessions and the waiting count              | Enable or disable in Raycast's command preferences         |
+| Raycast command                   | Purpose                                                              | Shortcuts                                                  |
+| --------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Subscribe to Current Conversation | Subscribe to the focused conversation                                | Assign a global hotkey in Raycast Preferences → Extensions |
+| All Sessions                      | Browse by project/agent, search, filter, and subscribe               | ↵ jump back · ⌘↵ subscribe · ⌘G cycle grouping · ⌘I details |
+| Subscriptions                     | Act on the sessions you follow                                       | ↵ jump back · ⌘↵ unsubscribe · ⌘D mark handled             |
+| Session Menu Bar                  | Show subscribed sessions and the waiting count                       | Enable or disable in Raycast's command preferences         |
 
 **Waiting for input** includes questions, permission requests, and failures, quota limits, or interruptions that need attention. **Turn ended** means the agent stopped this turn; **Completed** requires an explicit completion event. Marking a session handled hides it until its state changes or a new request arrives.
 
-See the [usage guide](docs/usage.md) for all shortcuts, status rules, title synchronization, and navigation fallbacks.
+See the [usage guide](docs/usage.md) for all shortcuts, grouping modes, subscription lifecycle rules, title synchronization, and navigation fallbacks.
 
 ## Compatibility
 
@@ -75,14 +75,17 @@ Agent Inbox manages conversations you already run. It does not host agents, assi
 
 State, subscriptions, configuration, and the notification queue live in `~/.sessions/`. Agent transcripts are read-only; there is no conversation upload service.
 
-| Setting              | Values / default                                 | Behavior                                                                                                |
-| -------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| Default terminal     | Terminal / iTerm2 / Ghostty; Terminal by default | Resumes a CLI session when the original window cannot be found                                          |
-| System notifications | On / off; on by default                          | Alerts only for subscribed, unhandled sessions that still need attention                                |
-| Menu bar             | Raycast command enable/disable                   | Shows subscribed sessions and the waiting count                                                         |
-| Full-text search     | On / off; off by default                         | Indexes user and agent messages locally when enabled in preferences; excludes tool output and reasoning |
+| Setting                           | Values / default                                                | Behavior                                                                                                                |
+| --------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Default terminal                  | Terminal / iTerm2 / Ghostty; Terminal by default                | Resumes a CLI session when the original window cannot be found                                                          |
+| System notifications              | On / off; on by default                                         | Alerts only for subscribed, unhandled sessions that still need attention                                                |
+| Notification jump                 | Ask for confirmation off / on; direct jump (off) by default     | Jumps straight back to the session when clicking a notification; enable to show a confirmation prompt first             |
+| Auto-subscribe new sessions       | Off (Manual) / After First Message / On Session Start; Off      | Automatically subscribes to new local sessions from hook events without overriding manual unsubscribes                  |
+| Auto-unsubscribe after inactivity | Never / 1 / 3 / 7 / 14 / 30 Days; 3 Days by default             | Unsubscribes inactive sessions while keeping sessions waiting for input; auto-archives completed sessions after 1 day   |
+| Menu bar                          | Raycast command enable/disable                                  | Shows subscribed sessions and the waiting count                                                                         |
+| Full-text search                  | On / off; off by default                                        | Indexes user and agent messages locally when enabled in preferences; excludes tool output and reasoning                 |
 
-Changes to native preferences sync to the background collector when you next open an extension command.
+Changes to native preferences sync to hooks and the background collector when you next open an extension command.
 
 The full-text index is stored at `~/.sessions/cache/conversation-search.sqlite`. Turning search off stops indexing and content queries; it does not delete the existing index. See [search and privacy](docs/usage.md#search).
 

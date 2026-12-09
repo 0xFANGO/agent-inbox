@@ -9,13 +9,25 @@
 | Command                               | Purpose                                                                                       | Shortcuts                                                                      |
 | ------------------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | **Subscribe to Current Conversation** | Subscribe to the focused desktop conversation or terminal session                             | Assign a global hotkey in Raycast Preferences → Extensions                     |
-| **All Sessions**                      | Browse all sessions, filter by subscription or status, and subscribe to the current window    | ↵ jump · ⌘↵ subscribe or unsubscribe · ⌘I details · ⌘R refresh                 |
+| **All Sessions**                      | Browse sessions grouped by project/agent/flat, filter by status, and subscribe                | ↵ jump · ⌘↵ subscribe or unsubscribe · ⌘G cycle grouping · ⌘I details · ⌘R     |
 | **Subscriptions**                     | Show subscribed, unhandled sessions in Waiting for You, Subscribed, and Completed sections    | ↵ jump · ⌘↵ unsubscribe · ⌘D mark handled · ⌘I details · ⌘⇧D archive completed |
 | **Session Menu Bar**                  | Show subscriptions and the waiting count; control visibility in Raycast's command preferences | —                                                                              |
 
 Subscription and status filters may overlap in **All Sessions**. The three **Subscriptions** sections are mutually exclusive. Running, turn-ended, and unknown sessions appear under **Subscribed**; a blue dot still indicates running. **Completed** contains only explicitly completed sessions.
 
 Both session lists use **Return to jump** and **⌘Return to subscribe or unsubscribe**. Raycast's bottom bar shows Jump to Session; Actions (⌘K) shows both shortcuts. Subscribing leaves the list open. **Subscribe to Current Conversation** is a separate root command, available directly from Raycast search or a global hotkey. It also remains in All Sessions → Actions and on **⌘⇧Return**. **Connect an Agent** and **Open Extension Preferences** remain in Actions.
+
+### Grouping in All Sessions
+
+When the search bar is empty, **All Sessions** organizes conversations into sections and persists your choice across launches:
+
+- **Project (default):** Groups sessions by normalized project path (`cwd` with trailing slashes trimmed). Distinct paths that share the same directory basename disambiguate their section titles with `~`-shortened paths (for example, `~/work/web` and `~/labs/web`). Conversations without a working directory appear under **No Project** (placed last when their activity timestamp is unknown). When grouped by project, rows omit the redundant project name from the subtitle and keep the host tag (`CLI` / `App`), while project names and full paths remain searchable.
+- **Agent:** Groups sessions under each agent name (`Claude`, `Codex`, or custom adapter) sorted by most recent activity.
+- **None (Recent):** Renders a single flat section ordered by recent activity, titled after the active filter (`All Sessions`, `Subscribed`, `Waiting for You`, or `Completed`).
+
+Groups sort by their most recent session activity, and sessions within each group sort by `updatedAt` descending. Section subtitles show the session count and, when any subscribed unhandled session in that group is waiting for input, the waiting count (for example, `4 · 1 waiting`). Switch modes from **Actions → Group by** or cycle with **⌘G** (`Cycle Grouping`).
+
+When the search bar contains text, **All Sessions** switches to a single **Search Results** section so search relevance ranking is preserved across projects and agents.
 
 Rows prioritize the title, project, host, and activity. Open details with **⌘I** for the latest message and full status. Full-text search results retain matching snippets. Subscription section headings show their session counts; the detail sidebar hides redundant row labels to leave more room for titles.
 
@@ -35,15 +47,18 @@ The interface and notification labels use English. Open **Actions → Open Exten
 
 - **Default Terminal:** Terminal, iTerm2, or Ghostty. Navigation first targets the original window. If that fails, the selected terminal runs `claude --resume <id>` or `codex resume <id>`.
 - **System Notifications:** Enabled by default. Only subscribed sessions with unhandled requests generate alerts. Handled, unsubscribed, answered, or disabled notifications are canceled before delivery. Reopen a command after changing the preference to synchronize the background collector.
+- **Notification Jump:** Unchecked by default. Clicking a system notification jumps straight back to the session. Enable **Ask for confirmation before jumping from a notification** to show a confirmation prompt in Raycast before switching windows.
+- **Auto-Subscribe New Sessions:** `Off (Manual)` by default; also supports `After First Message` and `On Session Start`. Open a command after changing this preference to sync hooks and the background collector.
+- **Auto-Unsubscribe After Inactivity:** `3 Days` by default (`Never`, `1 Day`, `3 Days`, `7 Days`, `14 Days`, or `30 Days`). Unsubscribes inactive non-waiting sessions and auto-archives completed sessions after 1 day.
 - **Full-Text Search:** Disabled by default. Enabling it explicitly permits local conversation indexing; disabling it does not delete the index.
 
 Enable or disable **Session Menu Bar** in Raycast's command preferences. Its refresh interval is one minute. There is no second visibility switch inside the extension.
 
 **Connect an Agent** remains in the session action menus. It connects Claude Code or Codex and shows progress and success/failure. Existing configuration is backed up to `*.agent-inbox.bak`. Codex still requires its own `/hooks` approval. Custom adapters are implemented through the [integration interfaces](integrations.md).
 
-### Upgrading from the earlier development version
+### Upgrading from an earlier version
 
-Native preferences now control terminal recovery, notifications, and content search. Review them once after updating: notifications default to on and full-text search defaults to off. The old language and menu-bar fields in `config.json` are no longer used. Use **Connect an Agent → Reconnect** after upgrading to restart the collector with the updated CLI. If Raycast still lists an older development copy under the former author name, disable that copy so only the current extension manages shared preferences.
+Native preferences control terminal recovery, notifications, notification jump confirmation, automatic subscription lifecycle, and content search. Open any Agent Inbox command once after updating preferences so `~/.sessions/config.json` and the installed helper CLI refresh. Existing databases migrate automatically to add subscription timestamps and origin tracking while preserving current subscriptions and handled state. Use **Connect an Agent → Reconnect** if you also want to restart the LaunchAgent immediately.
 
 ## State and subscriptions
 
@@ -54,6 +69,8 @@ Native preferences now control terminal recovery, notifications, and content sea
 - Structured questions and approvals persist by request ID. Stops, unrelated tools, and new turns do not clear them. Matching answers, cancellation, or closure events resolve only those requests. Codex desktop's asynchronous `accepted: true` means the question was issued, not answered; each question waits for its actual reply.
 - Natural-language requests are fallback hints. They never prove task completion, and new user input clears those inferred hints.
 - **Subscribe:** Follow a session and receive attention alerts. **Unsubscribe:** Stop collection and alerts; the conversation remains discoverable in All Sessions.
+- **Auto-subscribe modes:** When **Auto-Subscribe New Sessions** is `On Session Start`, new local hook events (`started`, prompts, tool activity, input requests, stops, completion, or abnormal stops) automatically subscribe the session. When set to `After First Message`, bare `SessionStart` (`started`) events stay unsubscribed until the first prompt or active turn event arrives (and if that first event already needs input, it notifies immediately). Transcript recovery snapshots, `ended` events, and silent background reconciliation never auto-subscribe. Manually unsubscribing a session marks it `manual_unsubscribed`, so later prompts or hook events in that session never re-subscribe it automatically.
+- **Auto-unsubscribe and completed auto-archive:** During each collector `watch` pass, when **Auto-Unsubscribe After Inactivity** is greater than `0` (`Never` disables both), sessions with no new events for longer than the configured window—measured from the later of `updatedAt` and `subscribedAt`—are automatically unsubscribed (`auto_unsubscribed`). Sessions in **Waiting for You** (`needs_input`) and cloud-only sessions without local timestamps (`updatedAt = 0`) are never auto-unsubscribed. Explicitly **Completed** (`done`) sessions first auto-archive after 1 day (`autoArchiveDoneHours`, default `24` hours in `config.json`) so they leave Subscriptions without losing subscription tracking, and then auto-unsubscribe once they pass the full inactivity threshold. Manually subscribing to an old historical session records `subscribedAt` so it is not pruned immediately while keeping its real `updatedAt` untouched.
 - **Mark as Handled (⌘D):** Hide the session until its state changes, a new request arrives, or it is resubscribed.
 - Subscriptions refresh roughly every two seconds, All Sessions every five seconds, and the menu bar at Raycast's one-minute interval.
 
@@ -100,4 +117,4 @@ Current-window subscription and return to the correct Codex desktop conversation
 
 Claude desktop IDs differ from CLI transcript UUIDs; putting a CLI UUID directly into a desktop continue link is invalid. Navigation through a verified local mapping has been tested. Activating an app or copying an ID is recovery, not proof that the target conversation was reached. Older terminals without the required scripting interface may only support application activation.
 
-A notification opens `raycast://…/inbox?context=…` and asks for confirmation (Return to jump, Escape to cancel). Return in Subscriptions jumps directly. Clickable notifications require `terminal-notifier`; without it, use the subscription list.
+Clicking a system notification opens `raycast://…/inbox?context=…`, enriches local Claude desktop session metadata, and jumps straight back to the session by default (or asks for confirmation first when **Notification Jump** is enabled; Return jumps, Escape cancels). If the session is no longer in the local database, Raycast shows a `Session not found` failure toast. Pressing Return in Subscriptions also jumps directly. Clickable notifications require `terminal-notifier`; without it, use the subscription list.

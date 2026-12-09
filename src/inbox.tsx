@@ -2,11 +2,11 @@ import { SessionLoadError } from "./components/SessionLoadError";
 import { openSessionCommand } from "./lib/launch";
 import { statusLabel } from "./core/format";
 import { isClaudeCloudOnly } from "./core/claude-desktop";
-import { Action, ActionPanel, Alert, confirmAlert, Icon, Keyboard, LaunchProps, List, showHUD } from "@raycast/api";
+import { Action, ActionPanel, Icon, Keyboard, LaunchProps, List, showHUD } from "@raycast/api";
 import { useCachedPromise } from "@raycast/utils";
 import { useEffect, useRef, useState } from "react";
 import { allAdapters } from "./core/adapters";
-import { agentHostLabel, hostTag, rowTime } from "./core/format";
+import { hostTag, rowTime } from "./core/format";
 import { projectName } from "./core/paths";
 import { groupInbox, InboxSection } from "./core/status";
 import { Config, Session } from "./core/types";
@@ -14,7 +14,7 @@ import { agentIcon, statusDot } from "./components/icons";
 import { ConnectionActions } from "./components/ConnectionActions";
 import { SessionDetail } from "./components/SessionDetail";
 import { extensionConfig } from "./lib/env";
-import { activeSessions, jumpBack, store } from "./lib/sessions";
+import { activeSessions, jumpBack, notificationJump, store } from "./lib/sessions";
 
 interface JumpContext {
   jump?: { agent: string; sessionId: string };
@@ -41,7 +41,7 @@ export default function Inbox(props: LaunchProps<{ launchContext?: JumpContext }
   }, [revalidate]);
   const connected = useCachedPromise(async () => allAdapters().some((a) => a.detect().hooked), []);
 
-  useConfirmJump(props.launchContext, config);
+  useNotificationJump(props.launchContext, config);
 
   const groups = groupInbox(data ?? []);
   const empty = !isLoading && SECTIONS.every((s) => groups[s.key].length === 0);
@@ -106,11 +106,20 @@ export default function Inbox(props: LaunchProps<{ launchContext?: JumpContext }
               }}
               onToggleSubscribe={async () => {
                 const next = !s.subscribed;
+                const now = Date.now();
                 await update(
-                  () => store.setSubscribed(s.agent, s.sessionId, next),
+                  () => store.setSubscribed(s.agent, s.sessionId, next, now),
                   (list) =>
                     list.map((x) =>
-                      x.agent === s.agent && x.sessionId === s.sessionId ? { ...x, subscribed: next } : x,
+                      x.agent === s.agent && x.sessionId === s.sessionId
+                        ? {
+                            ...x,
+                            subscribed: next,
+                            ...(next
+                              ? { handledAt: null, subscribedAt: now, subscriptionOrigin: "manual" as const }
+                              : { subscriptionOrigin: "manual_unsubscribed" as const }),
+                          }
+                        : x,
                     ),
                 );
               }}
@@ -207,26 +216,15 @@ function InboxItem(props: {
 }
 
 /**
- * Clicking a notification opens raycast://…/inbox?context={"jump":{…}}. Ask once, then jump.
- * Inside the inbox ↵ jumps without asking.
+ * Clicking a notification opens raycast://…/inbox?context={"jump":{…}}.
+ * Jump straight back by default, or ask once when confirmation is enabled.
  */
-function useConfirmJump(context: JumpContext | undefined, config: Config) {
-  const asked = useRef(false);
+function useNotificationJump(context: JumpContext | undefined, config: Config) {
+  const handled = useRef(false);
   useEffect(() => {
     const target = context?.jump;
-    if (!target || asked.current) return;
-    asked.current = true;
-    (async () => {
-      const s = await store.get(target.agent, target.sessionId);
-      if (!s) return;
-      const ok = await confirmAlert({
-        icon: Icon.ArrowNe,
-        title: "Jump back to " + agentHostLabel(s.agent, s.host) + "?",
-        message: s.title || s.sessionId,
-        primaryAction: { title: "Jump to Session", style: Alert.ActionStyle.Default },
-        dismissAction: { title: "Cancel" },
-      });
-      if (ok) await jumpBack(s, config);
-    })();
-  }, [context?.jump?.agent, context?.jump?.sessionId]);
+    if (!target || handled.current) return;
+    handled.current = true;
+    void notificationJump(target, config);
+  }, [context?.jump?.agent, context?.jump?.sessionId, config]);
 }

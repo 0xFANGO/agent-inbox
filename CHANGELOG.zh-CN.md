@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | **简体中文**
 
+## [Unreleased]
+
+- 点击系统通知默认直接跳回原会话，新增 **Notification Jump** 偏好可按需开启跳转前确认弹窗，并在目标会话缺失时提示错误。
+- **All Sessions** 支持按 **Project**（默认）、**Agent** 或 **None (Recent)** 分组（通过 **Actions → Group by** 或 **⌘G** 切换），支持同名项目目录区分、分区待输入计数，以及搜索时保留相关性排序。
+- 新增 **Auto-Subscribe New Sessions**（`Off (Manual)`、`After First Message`、`On Session Start`），根据本地 Hook 事件自动订阅新会话，尊重手动退订并忽略本地记录恢复快照。
+- 新增 **Auto-Unsubscribe After Inactivity**（默认 `3 Days`，支持 `Never` 至 `30 Days`），由后台采集器自动退订长期不活跃的非待输入会话，始终保留待输入会话，并在已完成会话满 1 天后自动归档。
+- 更新安装指南与测试记录，指向已上架的 Raycast Store 地址（`https://www.raycast.com/silencerichard/agent-inbox`）。
+
 ## [首次发布] - 2026-11-04
 
 - 按标题、项目或会话 ID 查找 Claude Code 和 Codex 会话，包括历史对话。

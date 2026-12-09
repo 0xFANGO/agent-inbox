@@ -12,14 +12,14 @@ import {
   showToast,
   Toast,
 } from "@raycast/api";
-import { showFailureToast, useCachedPromise } from "@raycast/utils";
+import { showFailureToast, useCachedPromise, useCachedState } from "@raycast/utils";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { hostTag, rowTime } from "./core/format";
 import { isClaudeCloudOnly } from "./core/claude-desktop";
 import { scanHistory } from "./core/history";
 import { projectName } from "./core/paths";
 import { mergeSessions } from "./core/merge";
-import { filterSessions, SessionFilter } from "./core/status";
+import { filterSessions, groupSessions, SessionFilter, SessionGroupBy } from "./core/status";
 import { ContentMatches, IndexProgress, searchSessions, SessionSearchIndex } from "./core/search";
 import { Config, Session } from "./core/types";
 import { agentIcon, statusDot } from "./components/icons";
@@ -31,10 +31,18 @@ import { ConnectionActions } from "./components/ConnectionActions";
 
 const key = (s: { agent: string; sessionId: string }) => `${s.agent}:${s.sessionId}`;
 
+const GROUP_ORDER: SessionGroupBy[] = ["project", "agent", "none"];
+
+function nextGroupBy(current: SessionGroupBy): SessionGroupBy {
+  const index = GROUP_ORDER.indexOf(current);
+  return GROUP_ORDER[(index === -1 ? 0 : index + 1) % GROUP_ORDER.length];
+}
+
 export default function AllSessions() {
   const config = extensionConfig();
   const [showDetail, setShowDetail] = useState(false);
   const [filter, setFilter] = useState<SessionFilter>("all");
+  const [groupBy, setGroupBy] = useCachedState<SessionGroupBy>("all-sessions-group-by", "project");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [contentMatches, setContentMatches] = useState<ContentMatches>({});
@@ -122,14 +130,34 @@ export default function AllSessions() {
     config.contentSearchEnabled ? contentMatches : {},
   ).filter((s) => search.trim() || s.title || s.summary || s.subscribed || s.status !== "idle");
   const hasSearch = search.trim().length > 0;
+  const filterTitle =
+    filter === "all"
+      ? "All Sessions"
+      : filter === "subscribed"
+        ? "Subscribed"
+        : filter === "needs_input"
+          ? "Waiting for You"
+          : "Completed";
+  const sections = hasSearch ? [] : groupSessions(sessions, groupBy, filterTitle);
+  const hideProject = !hasSearch && groupBy === "project";
 
   async function toggle(s: Session) {
     const next = !s.subscribed;
+    const now = Date.now();
     try {
-      await mutate(next ? store.subscribeEntry(s) : store.setSubscribed(s.agent, s.sessionId, false), {
+      await mutate(next ? store.subscribeEntry(s, {}, now) : store.setSubscribed(s.agent, s.sessionId, false, now), {
         optimisticUpdate: (list) =>
           (list ?? []).map((x) =>
-            key(x) === key(s) ? { ...x, subscribed: next, handledAt: next ? null : x.handledAt } : x,
+            key(x) === key(s)
+              ? {
+                  ...x,
+                  subscribed: next,
+                  handledAt: next ? null : x.handledAt,
+                  ...(next
+                    ? { subscribedAt: now, subscriptionOrigin: "manual" as const }
+                    : { subscriptionOrigin: "manual_unsubscribed" as const }),
+                }
+              : x,
           ),
         shouldRevalidateAfter: false,
       });
@@ -172,6 +200,7 @@ export default function AllSessions() {
       }
       actions={
         <ActionPanel>
+          <GroupingActions groupBy={groupBy} onChange={setGroupBy} />
           <Action title="Refresh" icon={Icon.ArrowClockwise} onAction={revalidate} />
           <SubscribeCurrentAction />
           <ConnectionActions />
@@ -183,38 +212,51 @@ export default function AllSessions() {
         title="No sessions found"
         description="Try another filter or search term"
       />
-      <List.Section
-        title={
-          filter === "all"
-            ? "All Sessions"
-            : filter === "subscribed"
-              ? "Subscribed"
-              : filter === "needs_input"
-                ? "Waiting for You"
-                : "Completed"
-        }
-        subtitle={String(sessions.length)}
-      >
-        {sessions.map((s) => (
-          <Row
-            key={key(s)}
-            s={s}
-            config={config}
-            showDetail={showDetail}
-            onToggleDetail={() => setShowDetail((v) => !v)}
-            onToggle={() => toggle(s)}
-            onRefresh={revalidate}
-            match={config.contentSearchEnabled && search.trim() ? contentMatches[key(s)]?.snippet : undefined}
-          />
-        ))}
-        {!isLoading && sessions.length === 0 && hasSearch && !config.contentSearchEnabled && (
-          <List.Item
-            icon={Icon.MagnifyingGlass}
-            title="No sessions found"
-            subtitle="Try another filter or search term"
-          />
-        )}
-      </List.Section>
+      {hasSearch ? (
+        <List.Section title="Search Results" subtitle={String(sessions.length)}>
+          {sessions.map((s) => (
+            <Row
+              key={key(s)}
+              s={s}
+              config={config}
+              showDetail={showDetail}
+              hideProject={false}
+              groupBy={groupBy}
+              onChangeGroupBy={setGroupBy}
+              onToggleDetail={() => setShowDetail((v) => !v)}
+              onToggle={() => toggle(s)}
+              onRefresh={revalidate}
+              match={config.contentSearchEnabled && search.trim() ? contentMatches[key(s)]?.snippet : undefined}
+            />
+          ))}
+          {!isLoading && sessions.length === 0 && !config.contentSearchEnabled && (
+            <List.Item
+              icon={Icon.MagnifyingGlass}
+              title="No sessions found"
+              subtitle="Try another filter or search term"
+            />
+          )}
+        </List.Section>
+      ) : (
+        sections.map((section) => (
+          <List.Section key={section.id} title={section.title} subtitle={section.subtitle}>
+            {section.sessions.map((s) => (
+              <Row
+                key={key(s)}
+                s={s}
+                config={config}
+                showDetail={showDetail}
+                hideProject={hideProject}
+                groupBy={groupBy}
+                onChangeGroupBy={setGroupBy}
+                onToggleDetail={() => setShowDetail((v) => !v)}
+                onToggle={() => toggle(s)}
+                onRefresh={revalidate}
+              />
+            ))}
+          </List.Section>
+        ))
+      )}
       {config.contentSearchEnabled && (indexing || indexProgress.failed > 0) && (
         <List.Section>
           <List.Item
@@ -266,6 +308,9 @@ function Row(props: {
   s: Session;
   config: Config;
   showDetail: boolean;
+  hideProject: boolean;
+  groupBy: SessionGroupBy;
+  onChangeGroupBy: (next: SessionGroupBy) => void;
   onToggle: () => void;
   onToggleDetail: () => void;
   onRefresh: () => void;
@@ -286,7 +331,7 @@ function Row(props: {
     if (props.match && !showDetail)
       accessories.push({ icon: Icon.MagnifyingGlass, tooltip: "Conversation content match" });
   }
-  const subtitle = [project, hostTag(s.host), props.match].filter(Boolean).join(" · ");
+  const subtitle = [props.hideProject ? "" : project, hostTag(s.host), props.match].filter(Boolean).join(" · ");
 
   return (
     <List.Item
@@ -312,6 +357,7 @@ function Row(props: {
             shortcut={{ modifiers: ["cmd"], key: "i" }}
             onAction={props.onToggleDetail}
           />
+          <GroupingActions groupBy={props.groupBy} onChange={props.onChangeGroupBy} />
           <Action
             title="Refresh"
             icon={Icon.ArrowClockwise}
@@ -323,6 +369,37 @@ function Row(props: {
         </ActionPanel>
       }
     />
+  );
+}
+
+function GroupingActions(props: { groupBy: SessionGroupBy; onChange: (next: SessionGroupBy) => void }) {
+  const { groupBy, onChange } = props;
+  return (
+    <>
+      <ActionPanel.Submenu title="Group by" icon={Icon.Folder}>
+        <Action
+          title="Project"
+          icon={groupBy === "project" ? Icon.Checkmark : Icon.Folder}
+          onAction={() => onChange("project")}
+        />
+        <Action
+          title="Agent"
+          icon={groupBy === "agent" ? Icon.Checkmark : Icon.Person}
+          onAction={() => onChange("agent")}
+        />
+        <Action
+          title="None (Recent)"
+          icon={groupBy === "none" ? Icon.Checkmark : Icon.Clock}
+          onAction={() => onChange("none")}
+        />
+      </ActionPanel.Submenu>
+      <Action
+        title="Cycle Grouping"
+        icon={Icon.Layers}
+        shortcut={{ modifiers: ["cmd"], key: "g" }}
+        onAction={() => onChange(nextGroupBy(groupBy))}
+      />
+    </>
   );
 }
 

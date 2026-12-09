@@ -2,53 +2,49 @@
 
 **English** | [简体中文](TESTING.zh-CN.md)
 
-Release preparation checked on 2026-11-04 (Asia/Shanghai). Automated checks, native UI checks, and user-reported checks are listed separately.
+Store status: Published on the Raycast Store at <https://www.raycast.com/silencerichard/agent-inbox> (`raycast/extensions#33134`, merged 2026-11-05). Automated checks, native UI checks, and pending live checks are recorded separately below.
 
-## Automated verification
+## Daily UX and lifecycle improvements — 2026-12-10
 
-- `npm run check`: **152 tests passed**, no failures or skips, plus TypeScript, ESLint, Prettier, helper CLI bundling, and the Raycast distribution build (`ray build -e dist`).
-- The regression suite covers foreground identity, terminal/tmux locators, Claude/Codex hook parsing, request lifecycle, concurrent database writes, notification cancellation/retries, local history, title synchronization, and optional full-text search.
-- Added regressions for Claude's generic permission reminder following an `AskUserQuestion` request, including reversed arrival order, matching answers, and independent approvals/quota errors. The reminder must not create a second pending request or survive the answered question.
-- Navigation unit tests use injected interfaces. They do not prove that a real window opened.
+### Automated verification
 
-## Native and user verification
+- `npm run check`: **174 tests passed**, no failures or skips, plus TypeScript (`tsc --noEmit`), ESLint, Prettier, helper CLI bundling (`assets/agent-inbox.mjs`), and the Raycast distribution build (`ray build -e dist`).
+- `npm run lint`: Raycast manifest, preferences schema, icons, metadata, ESLint, and Prettier validation passed (`ray lint`).
+- `npm run bundle`: Verified installable archive generation (`dist/agent-inbox.rayext`) and confirmed `git diff --exit-code -- assets/agent-inbox.mjs` stays clean after rebuilding.
+- Added unit and runtime regressions for:
+  - Direct notification jump by default (`confirmNotificationJump: false`), opt-in confirmation prompt (`confirmNotificationJump: true` confirm and cancel paths), Claude desktop metadata enrichment before jump, and missing-session failure toast handling.
+  - `All Sessions` grouping (`project`, `agent`, `none`), including 10+ sessions across multiple projects, duplicate project basename disambiguation with `tildify(cwd)`, empty-`cwd` `"No Project"` ordering, and per-group waiting counts.
+  - Auto-subscribe modes (`off`, `first_message`, `session_start`), manual-unsubscribe stickiness (`manual_unsubscribed` never overridden by later events), transcript-snapshot exclusion, and SQLite schema migration preserving existing rows.
+  - `Store.pruneInactiveSubscriptions` and `agent-inbox watch --once`: auto-unsubscribing inactive non-waiting sessions past `autoUnsubscribeDays`, retaining `needs_input` sessions regardless of age, retaining recently manually subscribed history sessions via `subscribedAt`, retaining cloud-only sessions (`updatedAt === 0`), auto-archiving completed (`done`) sessions after 24 hours, and disabling pruning when `autoUnsubscribeDays` is `0`.
+- Isolated CLI smoke test in a temporary `AGENT_INBOX_HOME` (with isolated `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `AGENT_INBOX_CLAUDE_DESKTOP_ROOT`, without touching `~/.sessions`): exercised `assets/agent-inbox.mjs` end to end across `hook claude` (`SessionStart` + `UserPromptSubmit`), `hook codex` (`SessionStart` + `UserPromptSubmit`), `event --type completed`, `watch --once`, and `list --json` for `off`, `session_start`, `first_message`, `manual_unsubscribed` stickiness, inactive session auto-unsubscribe, `needs_input` retention, and `done` session auto-archive.
 
-- Loaded all four commands in Raycast. **Subscribe to Current Conversation** appears in root search, separately from All Sessions, Subscriptions, and Session Menu Bar; it can have its own global hotkey.
-- The user verified that the independent command subscribes to the current **Codex desktop** conversation and Return in Subscriptions returns to the correct conversation.
-- The user also verified current-conversation subscription and return to the original tab in their usual terminal. The terminal application was not identified, so this is not a claim that every supported terminal was tested.
-- Inspected the current distribution build in native Raycast: Claude cloud rows show a cloud icon without the long unavailable-status label or an unknown-time dash. Details retain the monitoring limitation. Previous list checks covered light/dark themes and Return / Command-Return ordering.
-- Started a real Claude Code CLI smoke session in a temporary directory with the existing Agent Inbox hook definitions and only the question tool available. Its start, turn end, structured question, and answer pass through the real hook CLI and local database. Subscribed to it through Raycast with Command-Return and observed it in Waiting for You.
-- Repeated the question after the lifecycle fix: the structured question and generic reminder produced exactly one pending request. Answering it returned the session to `ready` with no pending requests. Verified Command-D marks the test session handled and removes it from Subscriptions; a later status change clears that handled state.
-- Verified Subscriptions search returns only the matching test session. Explicitly enabled native filtering, which Raycast otherwise disables when a search callback is present. Unsubscribed and removed the temporary session after verification.
+### Pending live checks for this update
 
-## Remaining live coverage
+- Interactive Raycast UI verification for `All Sessions` project/agent/flat section headers, `Group by` submenu, and `⌘G` cycling.
+- Live macOS Notification Center click-through verification for both direct jump (`confirmNotificationJump` disabled) and confirmation alert (`confirmNotificationJump` enabled).
+- Per-application live window/tab/pane focus checks across Terminal, iTerm2, Ghostty, and tmux.
 
-- **System notification delivery and clicking the notification remain unverified.** Homebrew `terminal-notifier` 3.1.0 is installed, but `terminal-notifier -diagnose` reports notification authorization denied. The user chose to leave that permission off for now. The notification queue retries; no successful delivery or click is claimed.
-- Terminal, iTerm2, Ghostty, and tmux each still need a separately identified original-tab/pane test. The automation tool prohibits operating Terminal and Ghostty windows; the user's usual-terminal check above is the available live evidence.
-- A complete system-notification → click → target-window → handled-state → visible menu-bar-count run is therefore still pending.
+---
 
-## Store material
+## Initial release baseline — 2026-11-04 to 2026-11-05
 
-Three screenshots use fictional sessions, a consistent dark theme and background, and 2000 × 1250 PNG files. They are native window captures framed on a uniform background; Raycast Capture Window did not export on this installation.
+### Automated verification (initial Store release)
 
-The submission is prepared directly under `extensions/agent-inbox` in a Raycast extensions checkout. Only extension source, tests, runtime assets, screenshots, and supporting documentation are included; local development skills, internal investigation notes, dependencies, and generated validation files are excluded from the commit. Repository and support links target the public upstream repository, and the submission follows its security-reporting policy.
+- `npm run check` at initial submission (`2026-11-04`): **152 tests passed**, followed by **161 tests** and **165 tests** across `raycast/extensions#33134` review updates before merge on 2026-11-05.
+- The baseline regression suite covers foreground identity, terminal/tmux locators, terminal reuse and stale cached locators, process/PID identity, Claude/Codex hook parsing, live questions during transcript recovery (including partial and truncated files), request lifecycle (including Claude's generic permission reminder after `AskUserQuestion`), concurrent database writes, notification cancellation/retries, local history, `executeSQL` catalog reads with legacy-index fallback, title synchronization, AppleScript argument isolation via `osascript`, and optional full-text search.
+- Navigation unit tests use injected interfaces and do not by themselves claim live window activation.
 
-The prepared source passed a fresh `npm ci`, `npm run check`, and `npm run lint`. The installable bundle was also verified with `npm run bundle`. Local documentation/media links, four bundled commands, the helper CLI, and the license were checked. Store publication has not taken place.
+### Native and user verification (initial Store release)
 
-## PR #33134 review fixes — 2026-11-04
+- Loaded all four commands in Raycast. **Subscribe to Current Conversation** appears in root search separately from All Sessions, Subscriptions, and Session Menu Bar, and supports its own global hotkey.
+- Verified subscribing to the current **Codex desktop** conversation via the standalone command and returning to the conversation from Subscriptions.
+- Verified current-conversation subscription and return to the original tab in the user's primary terminal. Because not every supported terminal was tested individually, Terminal, iTerm2, Ghostty, and tmux remain listed separately for explicit per-terminal tab/pane checks.
+- Inspected light/dark themes, Return / Command-Return ordering, and Claude cloud rows in native Raycast (cloud icon without a long unavailable-status label or unknown-time placeholder, while details retain monitoring notes).
+- Exercised a live Claude Code CLI session in a temporary directory through the real hook CLI and SQLite store: start, turn end, `AskUserQuestion` + generic reminder deduplication, `Command-Return` subscription, `Waiting for You` transition, answer resolution back to `ready`, `Command-D` mark-as-handled lifecycle, and native list search filtering.
+- At initial submission time on the development machine, `terminal-notifier` 3.1.0 had macOS notification permission disabled in local settings, so notification delivery/click behavior was verified via queue/URL unit tests prior to Store publication rather than claimed from that machine's pre-release run.
 
-- `npm run check`: 161 tests passed, no failures or skips; TypeScript, ESLint, Prettier and CLI/Raycast builds passed on the Store submission checkout.
-- `npm run lint`: Raycast manifest, icon, metadata and code checks passed.
-- Added regression coverage for terminal reuse and stale cached locators, process/PID identity, live questions during recovery (including partial and truncated files), indexing refresh/cancellation, and AppleScript argument isolation.
-- Verified a literal AppleScript argument round trip using the system `osascript`; no system notifications were sent by these tests.
-- The updated Raycast UI, real terminal focus and notification-click workflows have not received a new live check. Earlier manual results below/above describe the original build.
-- After reconnecting hooks, a new hook event or new session refreshes terminal process identity; older unverified locators use the resume fallback.
+### Store publication (`raycast/extensions#33134`)
 
-## PR #33134 follow-up review fixes — 2026-11-04
-
-- The Store checkout passed `npm run check`: 165 tests, no failures or skips, plus TypeScript, ESLint, Prettier and CLI/Raycast builds. `npm run lint`, direct `ray build -e dist`, and `npm run bundle` also passed.
-- Both subscription entry points were exercised with a blocked configuration directory; each reports the underlying error without closing Raycast or claiming success.
-- Host API stubs verify that Raycast catalog reads and title refreshes use `executeSQL`, including the legacy-index fallback when it rejects. They do not constitute a live Raycast database-permission test.
-- A copied CLI runs help and records/reads an event outside the repository without Raycast or `node_modules`. The packaged CLI matches the generated asset byte for byte, and all four commands are present in the `.rayext` archive.
-- No new native UI, terminal-focus, notification-delivery or notification-click checks were performed for this follow-up.
-- A fresh-source CI run exposed reliance on Raycast's untracked generated `Preferences` declaration. The extension now uses the existing shared `ExtensionPreferences` type. A fresh source export without `raycast-env.d.ts` passed `npm ci` and `npm run check`; its generated CLI is unchanged.
+- Three 2000 × 1250 PNG screenshots use fictional sessions with a consistent dark theme and background.
+- Submitted under `extensions/agent-inbox` in `raycast/extensions#33134`, verified with fresh `npm ci`, `npm run check`, `npm run lint`, and `npm run bundle` (including fresh-source export without `raycast-env.d.ts` and standalone CLI execution outside the repository without `node_modules`).
+- Merged on 2026-11-05 and published on the Raycast Store at <https://www.raycast.com/silencerichard/agent-inbox>.

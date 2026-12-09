@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { tempDir } from "./helpers";
@@ -70,7 +70,7 @@ test("hook CLI writes events into the database (built bundle)", (t) => {
       "codex-notify",
       JSON.stringify({ type: "agent-turn-complete", "thread-id": "t-9", cwd: "/w", "last-assistant-message": "ok." }),
     ],
-    { env },
+    { env: { ...env, TMUX_PANE: "%8" } },
   );
   execFileSync(
     process.execPath,
@@ -88,7 +88,7 @@ test("hook CLI writes events into the database (built bundle)", (t) => {
       "--title",
       "Plan",
     ],
-    { env },
+    { env: { ...env, TMUX_PANE: "%9" } },
   );
 
   const rows = JSON.parse(execFileSync(process.execPath, [CLI, "list", "--json"], { env, encoding: "utf8" }));
@@ -181,4 +181,126 @@ test("Codex notify forwards the original payload and arguments even if recording
   const deadline = Date.now() + 3000;
   while (!existsSync(capture) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(JSON.parse(readFileSync(capture, "utf8")), ["space and 'quote'", payload]);
+});
+
+test("CLI hooks and watch --once honor autoSubscribe modes and prune inactive or completed sessions", (t) => {
+  const root = tempDir(t);
+  const home = join(root, "state");
+  const claudeDir = join(root, "claude");
+  const codexDir = join(root, "codex");
+  const claudeDesktop = join(root, "claude-desktop");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(codexDir, { recursive: true });
+  mkdirSync(claudeDesktop, { recursive: true });
+
+  const env = {
+    ...process.env,
+    AGENT_INBOX_HOME: home,
+    CLAUDE_CONFIG_DIR: claudeDir,
+    CODEX_HOME: codexDir,
+    AGENT_INBOX_CLAUDE_DESKTOP_ROOT: claudeDesktop,
+  };
+  const setConfig = (patch: Record<string, unknown>) =>
+    writeFileSync(join(home, "config.json"), JSON.stringify({ notifications: false, ...patch }));
+  const runHook = (kind: "claude" | "codex", payload: object, pane: string) =>
+    execFileSync(process.execPath, [CLI, "hook", kind], {
+      env: { ...env, TMUX: "/tmp/tmux-test/default,1,0", TMUX_PANE: pane },
+      input: JSON.stringify(payload),
+    });
+  const listRows = () =>
+    JSON.parse(execFileSync(process.execPath, [CLI, "list", "--json"], { env, encoding: "utf8" })) as Array<{
+      agent: string;
+      sessionId: string;
+      subscribed: boolean;
+      subscriptionOrigin: string;
+      handledAt: number | null;
+      status: string;
+    }>;
+
+  // 1. autoSubscribe: "first_message" skips SessionStart and subscribes on UserPromptSubmit
+  setConfig({ autoSubscribe: "first_message", autoUnsubscribeDays: 3 });
+  runHook("claude", { hook_event_name: "SessionStart", session_id: "claude-fm", cwd: "/work/alpha" }, "%11");
+  runHook("codex", { hook_event_name: "SessionStart", session_id: "codex-fm", cwd: "/work/alpha" }, "%12");
+  let rows = listRows();
+  assert.equal(rows.find((r) => r.sessionId === "claude-fm")?.subscribed, false);
+  assert.equal(rows.find((r) => r.sessionId === "codex-fm")?.subscribed, false);
+
+  runHook(
+    "claude",
+    { hook_event_name: "UserPromptSubmit", session_id: "claude-fm", cwd: "/work/alpha", prompt: "Inspect build" },
+    "%11",
+  );
+  runHook(
+    "codex",
+    { hook_event_name: "UserPromptSubmit", session_id: "codex-fm", cwd: "/work/alpha", prompt: "Run lint" },
+    "%12",
+  );
+  rows = listRows();
+  assert.equal(rows.find((r) => r.sessionId === "claude-fm")?.subscribed, true);
+  assert.equal(rows.find((r) => r.sessionId === "codex-fm")?.subscribed, true);
+
+  // 2. autoSubscribe: "session_start" subscribes immediately on SessionStart
+  setConfig({ autoSubscribe: "session_start", autoUnsubscribeDays: 3 });
+  runHook("claude", { hook_event_name: "SessionStart", session_id: "claude-ss", cwd: "/work/beta" }, "%13");
+  runHook("codex", { hook_event_name: "SessionStart", session_id: "codex-ss", cwd: "/work/beta" }, "%14");
+  rows = listRows();
+  assert.equal(rows.find((r) => r.sessionId === "claude-ss")?.subscribed, true);
+  assert.equal(rows.find((r) => r.sessionId === "codex-ss")?.subscribed, true);
+
+  // 3. Seed inactive non-waiting, inactive waiting, and 30h-old completed sessions, then run watch --once
+  const now = Date.now();
+  const DAY = 86_400_000;
+  const HOUR = 3_600_000;
+  execFileSync(
+    process.execPath,
+    [CLI, "event", "--agent", "custom", "--session", "old-stopped", "--type", "stopped", "--at", String(now - 5 * DAY)],
+    { env: { ...env, TMUX: "/tmp/tmux-test/default,1,0", TMUX_PANE: "%15" } },
+  );
+  execFileSync(
+    process.execPath,
+    [
+      CLI,
+      "event",
+      "--agent",
+      "custom",
+      "--session",
+      "old-waiting",
+      "--type",
+      "needs_input",
+      "--at",
+      String(now - 5 * DAY),
+    ],
+    { env: { ...env, TMUX: "/tmp/tmux-test/default,1,0", TMUX_PANE: "%16" } },
+  );
+  execFileSync(
+    process.execPath,
+    [
+      CLI,
+      "event",
+      "--agent",
+      "custom",
+      "--session",
+      "done-yesterday",
+      "--type",
+      "completed",
+      "--at",
+      String(now - 30 * HOUR),
+    ],
+    { env: { ...env, TMUX: "/tmp/tmux-test/default,1,0", TMUX_PANE: "%17" } },
+  );
+
+  execFileSync(process.execPath, [CLI, "watch", "--once"], { env });
+  rows = listRows();
+
+  const oldStopped = rows.find((r) => r.sessionId === "old-stopped")!;
+  assert.equal(oldStopped.subscribed, false);
+  assert.equal(oldStopped.subscriptionOrigin, "auto_unsubscribed");
+
+  const oldWaiting = rows.find((r) => r.sessionId === "old-waiting")!;
+  assert.equal(oldWaiting.subscribed, true, "sessions waiting for input must never be auto-unsubscribed");
+
+  const doneYesterday = rows.find((r) => r.sessionId === "done-yesterday")!;
+  assert.equal(doneYesterday.subscribed, true);
+  assert.ok(doneYesterday.handledAt !== null, "completed session older than 1 day should auto-archive");
 });

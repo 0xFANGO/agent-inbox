@@ -1,8 +1,29 @@
-import { AgentEvent, Attention, PendingRequest, Session, SessionState } from "./types";
-
+import { agentName } from "./format";
 import { releaseTerminal } from "./locate";
+import { projectName, tildify } from "./paths";
+import { AgentEvent, Attention, AutoSubscribeMode, EventType, PendingRequest, Session, SessionState } from "./types";
 
 export const TITLE_MAX = 80;
+
+const FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS: ReadonlySet<EventType> = new Set<EventType>([
+  "progress",
+  "tool",
+  "needs_input",
+  "stopped",
+  "completed",
+  "failed",
+  "quota",
+  "interrupted",
+]);
+
+function canAutoSubscribe(prev: Session, ev: AgentEvent, mode: AutoSubscribeMode | undefined): boolean {
+  if (!mode || mode === "off") return false;
+  if (prev.subscribed || prev.subscriptionOrigin === "manual_unsubscribed") return false;
+  if (ev.type === "snapshot" || ev.type === "ended" || ev.source === "transcript") return false;
+  if (mode === "session_start") return ev.type === "started" || FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS.has(ev.type);
+  if (mode === "first_message") return FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS.has(ev.type);
+  return false;
+}
 
 /** Turn a prompt or message into a one-line title. */
 export function toTitle(text: string | undefined): string {
@@ -66,7 +87,11 @@ export function asksForInput(text: string | undefined): boolean {
 }
 
 /** Pure reducer. Pending request identity is independent of the current turn's phase. */
-export function applyEvent(prev: Session | undefined, ev: AgentEvent): Transition | null {
+export function applyEvent(
+  prev: Session | undefined,
+  ev: AgentEvent,
+  options?: { autoSubscribe?: AutoSubscribeMode },
+): Transition | null {
   if (!Number.isFinite(ev.at) || ev.at < 0) return null;
   const previous: SessionState = prev?.state ?? {
     phase: prev?.status === "needs_input" ? "running" : (prev?.status ?? "idle"),
@@ -204,6 +229,7 @@ export function applyEvent(prev: Session | undefined, ev: AgentEvent): Transitio
     updatedAt: ev.at,
     transcriptPath: "",
   };
+  const autoSubscribed = canAutoSubscribe(base, ev, options?.autoSubscribe);
   const newRequest = state.pending.some(
     (r) => !previous.pending.some((p) => p.id === r.id || (p.inferred && p.attention === r.attention)),
   );
@@ -224,7 +250,8 @@ export function applyEvent(prev: Session | undefined, ev: AgentEvent): Transitio
           ? { ...base.locator, ...stripEmpty(ev.locator), ...(ev.locator.tty ? { observedAt: ev.at } : {}) }
           : base.locator,
     transcriptPath: ev.transcriptPath || base.transcriptPath,
-    handledAt: statusChanged ? null : base.handledAt,
+    ...(autoSubscribed ? { subscribed: true, subscribedAt: ev.at, subscriptionOrigin: "auto" as const } : {}),
+    handledAt: autoSubscribed || statusChanged ? null : base.handledAt,
     updatedAt: Math.max(base.updatedAt, ev.at),
   };
   return { next, notify: next.subscribed && status === "needs_input" && statusChanged, changed: true };
@@ -247,10 +274,109 @@ export type InboxSection = "needs_input" | "subscribed" | "done";
 
 export type SessionFilter = "all" | "subscribed" | "needs_input" | "done";
 
+export type SessionGroupBy = "project" | "agent" | "none";
+
+export interface SessionGroup {
+  id: string;
+  title: string;
+  subtitle: string;
+  sessions: Session[];
+}
+
 /** Subscription and status filters overlap; the default view keeps every session discoverable. */
 export function filterSessions(sessions: Session[], filter: SessionFilter): Session[] {
   if (filter === "all") return sessions;
   return sessions.filter((s) => (filter === "subscribed" ? s.subscribed : s.status === filter));
+}
+
+function normalizeProjectCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/\/+$/, "") || "/";
+}
+
+function groupSubtitle(sessions: Session[]): string {
+  const waiting = waitingCount(sessions);
+  return waiting > 0 ? `${sessions.length} · ${waiting} waiting` : String(sessions.length);
+}
+
+function sortByRecent(sessions: Session[]): Session[] {
+  return [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/** Group All Sessions rows by project directory, agent, or flat recent order. */
+export function groupSessions(sessions: Session[], groupBy: SessionGroupBy, fallbackTitle?: string): SessionGroup[] {
+  if (sessions.length === 0) return [];
+  if (groupBy === "none") {
+    const sorted = sortByRecent(sessions);
+    return [
+      {
+        id: "none",
+        title: fallbackTitle ?? "All Sessions",
+        subtitle: groupSubtitle(sorted),
+        sessions: sorted,
+      },
+    ];
+  }
+  if (groupBy === "agent") {
+    const buckets = new Map<string, Session[]>();
+    for (const s of sessions) {
+      const bucket = buckets.get(s.agent);
+      if (bucket) bucket.push(s);
+      else buckets.set(s.agent, [s]);
+    }
+    return [...buckets.entries()]
+      .map(([agent, list]) => {
+        const sorted = sortByRecent(list);
+        return {
+          id: `agent:${agent}`,
+          title: agentName(agent),
+          subtitle: groupSubtitle(sorted),
+          sessions: sorted,
+          maxUpdatedAt: sorted[0]?.updatedAt ?? 0,
+        };
+      })
+      .sort((a, b) => b.maxUpdatedAt - a.maxUpdatedAt)
+      .map(({ id, title, subtitle, sessions: items }) => ({ id, title, subtitle, sessions: items }));
+  }
+
+  const buckets = new Map<string, Session[]>();
+  for (const s of sessions) {
+    const norm = normalizeProjectCwd(s.cwd);
+    const bucket = buckets.get(norm);
+    if (bucket) bucket.push(s);
+    else buckets.set(norm, [s]);
+  }
+
+  const basenameCounts = new Map<string, number>();
+  for (const norm of buckets.keys()) {
+    if (!norm) continue;
+    const base = projectName(norm);
+    basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
+  }
+
+  return [...buckets.entries()]
+    .map(([norm, list]) => {
+      const sorted = sortByRecent(list);
+      const isNoProject = norm === "";
+      const base = isNoProject ? "No Project" : projectName(norm);
+      const title = isNoProject ? "No Project" : (basenameCounts.get(base) ?? 0) > 1 ? tildify(norm) : base;
+      return {
+        id: isNoProject ? "project:__none__" : `project:${norm}`,
+        title,
+        subtitle: groupSubtitle(sorted),
+        sessions: sorted,
+        maxUpdatedAt: sorted[0]?.updatedAt ?? 0,
+        isNoProject,
+      };
+    })
+    .sort((a, b) => {
+      const aNoProjectZero = a.isNoProject && a.maxUpdatedAt <= 0 ? 1 : 0;
+      const bNoProjectZero = b.isNoProject && b.maxUpdatedAt <= 0 ? 1 : 0;
+      if (aNoProjectZero !== bNoProjectZero) return aNoProjectZero - bNoProjectZero;
+      return b.maxUpdatedAt - a.maxUpdatedAt;
+    })
+    .map(({ id, title, subtitle, sessions: items }) => ({ id, title, subtitle, sessions: items }));
 }
 
 /**

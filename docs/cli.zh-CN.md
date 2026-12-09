@@ -17,18 +17,18 @@ node assets/agent-inbox.mjs --help
 
 ## 命令
 
-| 命令                     | 参数与默认值                                | 行为                                                                           |
-| ------------------------ | ------------------------------------------- | ------------------------------------------------------------------------------ |
-| `help` / `--help` / `-h` | 无                                          | 打印帮助，不创建数据库或日志                                                   |
-| `list`                   | `--json`：布尔开关，默认关闭                | 列出数据库中最近的最多 100 条会话；不扫描所有历史文件                          |
-| `jump <agent> <session>` | 两个必填字符串                              | 跳回已记录会话；不存在或跳转失败时非零退出                                     |
-| `event`                  | 见下表                                      | 上报外部状态事件，可能为已订阅会话入队通知                                     |
-| `hook <claude\|codex>`   | stdin JSON                                  | 接收客户端 Hook；无效或不支持的载荷忽略，异常记录日志并以 0 退出               |
-| `hook codex-notify`      | 最后一个参数为 JSON；可选 `--then <cmd...>` | 记录 Codex notify，并保留原通知程序的转发                                      |
-| `watch`                  | `--once`：布尔开关，默认关闭                | 采集已订阅会话、同步标题并投递通知；默认循环，轮次间约 2 秒，`--once` 只跑一轮 |
-| `deliver`                | 无                                          | 投递持久化队列中的有效通知                                                     |
-| `install <agent...>`     | 来源 ID；`--collector` 默认关闭             | 写入 Hook 配置；可选安装 / 重启 macOS 用户级采集器                             |
-| `version`                | 无                                          | 输出 `agent-inbox 1`，其中 1 是内部 CLI 协议修订号，不是发布版本               |
+| 命令                     | 参数与默认值                                | 行为                                                                                               |
+| ------------------------ | ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `help` / `--help` / `-h` | 无                                          | 打印帮助，不创建数据库或日志                                                                       |
+| `list`                   | `--json`：布尔开关，默认关闭                | 列出数据库中最近的最多 100 条会话；不扫描所有历史文件                                              |
+| `jump <agent> <session>` | 两个必填字符串                              | 跳回已记录会话；不存在或跳转失败时非零退出                                                         |
+| `event`                  | 见下表                                      | 上报外部状态事件；开启自动订阅时可自动订阅新会话，并为已订阅会话入队通知                           |
+| `hook <claude\|codex>`   | stdin JSON                                  | 接收客户端 Hook；无效或不支持的载荷忽略，异常记录日志并以 0 退出                                   |
+| `hook codex-notify`      | 最后一个参数为 JSON；可选 `--then <cmd...>` | 记录 Codex notify，并保留原通知程序的转发                                                          |
+| `watch`                  | `--once`：布尔开关，默认关闭                | 采集已订阅会话、清理不活跃订阅并归档到期完成会话、同步标题并投递通知；默认约 2 秒循环，`--once` 单轮 |
+| `deliver`                | 无                                          | 投递持久化队列中的有效通知                                                                         |
+| `install <agent...>`     | 来源 ID；`--collector` 默认关闭             | 写入 Hook 配置；可选安装 / 重启 macOS 用户级采集器                                                 |
+| `version`                | 无                                          | 输出 `agent-inbox 1`，其中 1 是内部 CLI 协议修订号，不是发布版本                                   |
 
 `watch` 收到 SIGINT / SIGTERM 后在当前轮结束时退出。采集异常写日志；单轮采集模式的退出码不能代替日志检查。`deliver` 失败的通知由队列退避重试。
 
@@ -94,4 +94,4 @@ Demo session: needs_input
 | `AGENT_INBOX_CLAUDE_DESKTOP_ROOT` | `~/Library/Application Support/Claude/claude-code-sessions` | Claude 桌面 metadata 根目录                 |
 | `AGENT_INBOX_SQLITE`              | 优先系统 `/usr/bin/sqlite3`，随后 Homebrew 路径 / PATH      | SQLite 可执行文件；无效路径会产生数据库错误 |
 
-恢复终端、通知和全文搜索以 Raycast 原生偏好为准，打开命令时同步到 `config.json`；菜单栏显示由 Raycast 命令开关控制，界面与通知标签统一为英文。`config.json` 读取失败时采用默认配置；当前不对手写字段做完整 schema 校验，建议使用界面设置。默认值见 [README](../README.zh-CN.md#数据与设置)。
+恢复终端、通知、通知跳转确认、自动订阅与不活跃退订、全文搜索均以 Raycast 原生偏好为准，打开命令时同步到 `config.json`；菜单栏显示由 Raycast 命令开关控制，界面与通知标签统一为英文。`config.json` 读取失败时采用默认配置，偏好字段在读取时做规范化。默认值见 [README](../README.zh-CN.md#数据与设置)。

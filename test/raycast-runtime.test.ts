@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test, TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
+import { DEFAULT_CONFIG } from "../src/core/config";
 import { Session } from "../src/core/types";
 import { tempDir } from "./helpers";
 
@@ -15,7 +16,7 @@ const code = buildSync({
     contents: `
       export { default as command } from "./src/subscribe-current";
       export { subscribeCurrent } from "./src/lib/subscribe-current";
-      export { store, refreshSessionTitles } from "./src/lib/sessions";
+      export { store, refreshSessionTitles, notificationJump } from "./src/lib/sessions";
       export { readCodexDesktopSessions } from "./src/lib/codex-desktop";
     `,
     resolveDir: process.cwd(),
@@ -31,13 +32,37 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
   const root = tempDir(t);
   const state = join(root, "state");
   const catalog = join(root, "codex");
+  const claudeDesktop = join(root, "claude-desktop");
   mkdirSync(catalog);
+  mkdirSync(claudeDesktop);
   const failures: { error: Error; title: string }[] = [];
   const hud: string[] = [];
+  const toasts: { style?: string; title: string; message?: string }[] = [];
+  const alerts: { title: string; message?: string }[] = [];
+  let confirmResult = true;
   let closes = 0;
   const api = {
     environment: { assetsPath: join(root, "assets"), ownerOrAuthorName: "test", extensionName: "agent-inbox" },
-    getPreferenceValues: () => ({ notifications: false, contentSearchEnabled: false, resumeTerminal: "terminal" }),
+    getPreferenceValues: () => ({
+      notifications: false,
+      confirmNotificationJump: false,
+      contentSearchEnabled: false,
+      resumeTerminal: "terminal",
+      autoSubscribe: "off",
+      autoUnsubscribeDays: "3",
+    }),
+    Alert: { ActionStyle: { Default: "default", Destructive: "destructive", Cancel: "cancel" } },
+    Icon: { ArrowNe: "arrow-ne" },
+    Toast: { Style: { Animated: "animated", Success: "success", Failure: "failure" } },
+    showToast: async (options: { style?: string; title: string; message?: string }) => {
+      const record = { ...options, hide: () => {} };
+      toasts.push(record);
+      return record;
+    },
+    confirmAlert: async (options: { title: string; message?: string }) => {
+      alerts.push({ title: options.title, message: options.message });
+      return confirmResult;
+    },
     closeMainWindow: async () => {
       closes++;
     },
@@ -56,7 +81,15 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
     module,
     exports: module.exports,
     require: (id: string) => (id === "@raycast/api" ? api : id === "@raycast/utils" ? utils : requireModule(id)),
-    process: { ...process, env: { ...process.env, AGENT_INBOX_HOME: state, CODEX_HOME: catalog } },
+    process: {
+      ...process,
+      env: {
+        ...process.env,
+        AGENT_INBOX_HOME: state,
+        CODEX_HOME: catalog,
+        AGENT_INBOX_CLAUDE_DESKTOP_ROOT: claudeDesktop,
+      },
+    },
     Buffer,
     URL,
     setTimeout,
@@ -65,14 +98,21 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
   return {
     state,
     catalog,
+    claudeDesktop,
     failures,
     hud,
+    toasts,
+    alerts,
+    setConfirmResult: (value: boolean) => {
+      confirmResult = value;
+    },
     closes: () => closes,
     app: module.exports as {
       command: typeof import("../src/subscribe-current").default;
       subscribeCurrent: typeof import("../src/lib/subscribe-current").subscribeCurrent;
       store: import("../src/core/db").Store;
       refreshSessionTitles: typeof import("../src/lib/sessions").refreshSessionTitles;
+      notificationJump: typeof import("../src/lib/sessions").notificationJump;
       readCodexDesktopSessions: typeof import("../src/lib/codex-desktop").readCodexDesktopSessions;
     },
   };
@@ -129,4 +169,81 @@ test("an unavailable Raycast catalog retains the legacy index fallback", async (
   writeFileSync(join(r.catalog, "session_index.jsonl"), JSON.stringify({ id: "one", thread_name: "Index name" }));
   const [entry] = await r.app.readCodexDesktopSessions();
   assert.equal(entry.title, "Index name");
+});
+
+test("notificationJump jumps directly by default, supports opt-in confirmation, and reports missing sessions", async (t) => {
+  const r = runtime(t);
+  const desktopDir = join(r.claudeDesktop, "org-1");
+  mkdirSync(desktopDir, { recursive: true });
+  writeFileSync(
+    join(desktopDir, "local_abc123.json"),
+    JSON.stringify({
+      sessionId: "local_abc123",
+      cliSessionId: "cli-uuid-1",
+      title: "Review deployment checks",
+    }),
+  );
+
+  await r.app.store.put({
+    agent: "claude",
+    sessionId: "cli-uuid-1",
+    host: "cli",
+    title: "Review deployment checks",
+    cwd: "/work/service",
+    status: "needs_input",
+    attention: "question",
+    summary: "Proceed?",
+    locator: {},
+    subscribed: true,
+    handledAt: null,
+    startedAt: 100,
+    updatedAt: 200,
+    transcriptPath: "",
+  });
+
+  const jumped: Session[] = [];
+  const jump = async (session: Session) => {
+    jumped.push(session);
+  };
+
+  // 1. Missing session shows failure toast ("Session not found") without confirmAlert or jump
+  await r.app.notificationJump({ agent: "claude", sessionId: "missing" }, DEFAULT_CONFIG, { jump });
+  assert.equal(r.toasts.length, 1);
+  assert.equal(r.toasts[0].style, "failure");
+  assert.equal(r.toasts[0].title, "Session not found");
+  assert.equal(r.alerts.length, 0);
+  assert.equal(jumped.length, 0);
+
+  // 2. Default confirmNotificationJump: false jumps directly without confirmAlert and enriches Claude desktop metadata
+  await r.app.notificationJump(
+    { agent: "claude", sessionId: "cli-uuid-1" },
+    { ...DEFAULT_CONFIG, confirmNotificationJump: false },
+    { jump },
+  );
+  assert.equal(r.alerts.length, 0);
+  assert.equal(jumped.length, 1);
+  assert.equal(jumped[0].host, "app");
+  assert.equal(jumped[0].locator.claudeDesktopId, "local_abc123");
+
+  // 3. Opt-in confirmNotificationJump: true cancels when confirmAlert returns false
+  r.setConfirmResult(false);
+  await r.app.notificationJump(
+    { agent: "claude", sessionId: "cli-uuid-1" },
+    { ...DEFAULT_CONFIG, confirmNotificationJump: true },
+    { jump },
+  );
+  assert.equal(r.alerts.length, 1);
+  assert.equal(r.alerts[0].title, "Jump back to Claude · Desktop?");
+  assert.equal(r.alerts[0].message, "Review deployment checks");
+  assert.equal(jumped.length, 1, "canceling confirmation must not jump");
+
+  // 4. Opt-in confirmNotificationJump: true jumps when confirmAlert returns true
+  r.setConfirmResult(true);
+  await r.app.notificationJump(
+    { agent: "claude", sessionId: "cli-uuid-1" },
+    { ...DEFAULT_CONFIG, confirmNotificationJump: true },
+    { jump },
+  );
+  assert.equal(r.alerts.length, 2);
+  assert.equal(jumped.length, 2);
 });

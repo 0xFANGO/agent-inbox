@@ -7,6 +7,10 @@ export type Status = "running" | "needs_input" | "ready" | "done" | "idle" | "un
 /** Why a session needs attention (borrowed from t3code: input / permission / failed / quota). */
 export type Attention = "input" | "question" | "permission" | "failed" | "quota" | "interrupted";
 
+export type AutoSubscribeMode = "off" | "first_message" | "session_start";
+
+export type SubscriptionOrigin = "" | "manual" | "auto" | "manual_unsubscribed" | "auto_unsubscribed";
+
 /**
  * Unified event format written by every adapter.
  * - started: a session was opened or resumed
@@ -114,6 +118,8 @@ export interface Session {
   summary: string;
   locator: Locator;
   subscribed: boolean;
+  subscribedAt?: number | null;
+  subscriptionOrigin?: SubscriptionOrigin;
   /** Set by "Mark as Handled" (⌘D). Cleared when the status changes. */
   handledAt: number | null;
   startedAt: number;
@@ -147,6 +153,8 @@ export interface HistoryEntry {
 
 export interface Config {
   notifications: boolean;
+  /** Ask before jumping when opening Raycast from a system notification. */
+  confirmNotificationJump: boolean;
   /** Channel IDs; credentials and transport details belong to the channel implementation. */
   notificationChannels?: string[];
   /** Explicit opt-in to reading and indexing full local conversation bodies. */
@@ -155,6 +163,12 @@ export interface Config {
   deeplinkBase: string;
   /** Terminal used when a CLI session has to be resumed in a new window. */
   resumeTerminal: ResumeTerminal;
+  /** Automatically subscribe to new local sessions when hook events arrive. */
+  autoSubscribe: AutoSubscribeMode;
+  /** Days of inactivity before non-waiting subscriptions are automatically unsubscribed (0 disables). */
+  autoUnsubscribeDays: number;
+  /** Hours before explicitly completed subscriptions are automatically archived (default 24). */
+  autoArchiveDoneHours?: number;
 }
 
 export type ResumeTerminal = "terminal" | "iterm" | "ghostty";

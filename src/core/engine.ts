@@ -10,6 +10,11 @@ export class EventEngine {
   ) {}
 
   ingest(event: AgentEvent, options: { silent?: boolean } = {}) {
-    return this.store.record(event, { channels: enabledChannels(this.config()), ...options });
+    const current = this.config();
+    return this.store.record(event, {
+      channels: enabledChannels(current),
+      ...options,
+      autoSubscribe: options.silent ? "off" : current.autoSubscribe,
+    });
   }
 }

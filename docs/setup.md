@@ -14,7 +14,7 @@ Hooks and the background collector use an existing Node.js installation when ava
 
 ## Install in Raycast
 
-Agent Inbox is not yet published in the Store. Once approved, open Raycast's **Store** command, search for **Agent Inbox**, and install it. Then connect an agent below. Store installation does not require cloning a repository or running npm. Until then, use a source checkout as described below.
+Install **Agent Inbox** from the [Raycast Store](https://www.raycast.com/silencerichard/agent-inbox), or open Raycast's **Store** command, search for **Agent Inbox**, and install it. Then connect an agent below. Store installation does not require cloning a repository or running npm. Use a source checkout below only if you are developing or testing local changes.
 
 ## Install from source
 
@@ -36,7 +36,7 @@ To review a change in the Raycast extensions repository, run the npm commands fr
 1. Open **All Sessions**, then its action menu (⌘K), and choose **Connect an Agent**.
 2. Select Claude Code or Codex and press Return. The panel reports progress and the result.
 3. For Codex, approve new hooks with `/hooks` inside Codex. Whether an existing session loads new hooks depends on the client; verify with a new session if needed.
-4. In **All Sessions**, select a conversation and press ⌘Return to subscribe. To follow the focused conversation, invoke Raycast from the agent window and run **Subscribe to Current Conversation** directly. All Sessions also keeps **Actions → Subscribe to Current Conversation** (⌘⇧Return).
+4. In **All Sessions**, select a conversation and press ⌘Return to subscribe, or enable **Auto-Subscribe New Sessions** in extension preferences. To follow the focused conversation, invoke Raycast from the agent window and run **Subscribe to Current Conversation** directly. All Sessions also keeps **Actions → Subscribe to Current Conversation** (⌘⇧Return).
 5. Open **Subscriptions**. Monitored sessions enter **Waiting for You** when an answer or permission is needed. With notifications enabled, new requests trigger an alert. Press Return to jump back.
 
 Start by subscribing to an existing session to check the list. Test alerts with a new question or permission request: recovering historical state does not send old notifications.
@@ -51,7 +51,7 @@ For clickable notifications, install with Homebrew:
 brew install terminal-notifier
 ```
 
-Without it, system notifications still display but cannot navigate back. Clicking a notification opens a confirmation in Raycast before jumping; Return within **Subscriptions** jumps directly. macOS notification permissions and Focus settings also affect delivery.
+Without it, system notifications still display but cannot navigate back. Clicking a notification jumps straight back to the session by default; enable **Notification Jump** (`Ask for confirmation before jumping from a notification`) in extension preferences if you prefer a confirmation prompt first. Return within **Subscriptions** also jumps directly. macOS notification permissions and Focus settings affect delivery.
 
 ## What setup changes
 
