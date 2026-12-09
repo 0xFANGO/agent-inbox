@@ -225,6 +225,7 @@ test("auto-subscribe integrates with EventEngine, Claude/Codex hooks, manual uns
   );
   assert.equal(legacyRow.subscriptionOrigin, "manual");
   assert.equal(legacyRow.title, "Legacy Session");
+  assert.equal(await migratedStore.readCursor("migration:subscribed_at_v1"), "done");
 
   const unsubLegacy = (await migratedStore.get("claude", "legacy-unsub"))!;
   assert.equal(unsubLegacy.subscribed, false);
@@ -352,6 +353,57 @@ test("auto-subscribe integrates with EventEngine, Claude/Codex hooks, manual uns
     snapshot: { phase: "ready", at: 800, source: "transcript", pending: [], resolved: [] },
   });
   assert.equal((await store.get("claude", "transcript-1"))!.subscribed, false);
+});
+
+test("concurrent Store initializers atomically backfill legacy subscribed_at after post-ALTER crash without premature pruning", async (t) => {
+  const DAY = 86_400_000;
+  const crashPath = join(tempDir(t), "post-alter-crash.sqlite");
+  const tenDaysAgo = Date.now() - 10 * DAY;
+
+  // Simulate a DB where ALTER TABLE added subscribed_at and subscription_origin,
+  // but the process crashed before recording 'migration:subscribed_at_v1'.
+  await exec(
+    crashPath,
+    "CREATE TABLE sessions (agent TEXT NOT NULL, session_id TEXT NOT NULL, host TEXT NOT NULL DEFAULT 'cli', title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', attention TEXT, summary TEXT NOT NULL DEFAULT '', locator TEXT NOT NULL DEFAULT '{}', subscribed INTEGER NOT NULL DEFAULT 0, subscribed_at INTEGER, subscription_origin TEXT NOT NULL DEFAULT '', handled_at INTEGER, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, transcript_path TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (agent, session_id)); " +
+      `INSERT INTO sessions VALUES ('claude','post-alter','cli','Crashed Mid-Migration','/work/app','ready',NULL,'','{}',1,NULL,'',NULL,${tenDaysAgo},${tenDaysAgo},'','{}',1);`,
+  );
+
+  const beforeInit = Date.now();
+  const storeA = new Store(crashPath);
+  const storeB = new Store(crashPath);
+
+  // Race two independent initializers directly into pruneInactiveSubscriptions
+  const [pruneA, pruneB] = await Promise.all([
+    storeA.pruneInactiveSubscriptions({ autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 }, beforeInit + 1000),
+    storeB.pruneInactiveSubscriptions({ autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 }, beforeInit + 1000),
+  ]);
+  const afterInit = Date.now();
+
+  assert.deepEqual(pruneA, { unsubscribed: 0, archivedDone: 0 });
+  assert.deepEqual(pruneB, { unsubscribed: 0, archivedDone: 0 });
+
+  const migrated = (await storeA.get("claude", "post-alter"))!;
+  assert.equal(migrated.subscribed, true);
+  assert.equal(migrated.updatedAt, tenDaysAgo);
+  assert.equal(migrated.subscriptionOrigin, "manual");
+  assert.ok(
+    typeof migrated.subscribedAt === "number" &&
+      migrated.subscribedAt >= beforeInit &&
+      migrated.subscribedAt <= afterInit,
+  );
+  assert.equal(await storeA.readCursor("migration:subscribed_at_v1"), "done");
+
+  // Reopening does not extend the grace timestamp, and pruning >3 days later unsubscribes it
+  const storeC = new Store(crashPath);
+  assert.equal((await storeC.get("claude", "post-alter"))!.subscribedAt, migrated.subscribedAt);
+  assert.deepEqual(
+    await storeC.pruneInactiveSubscriptions(
+      { autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 },
+      migrated.subscribedAt! + 3 * DAY + 1,
+    ),
+    { unsubscribed: 1, archivedDone: 0 },
+  );
+  assert.equal((await storeC.get("claude", "post-alter"))!.subscribed, false);
 });
 
 test("pruneInactiveSubscriptions enforces inactivity, needs_input protection, done auto-archive, subscribedAt grace, and cloud safety", async (t) => {
@@ -505,4 +557,50 @@ test("pruneInactiveSubscriptions gives 1-day inactivity unsubscribe precedence o
   assert.equal(row.subscribed, false);
   assert.equal(row.subscriptionOrigin, "auto_unsubscribed");
   assert.equal(row.handledAt, null);
+});
+
+test("pruneInactiveSubscriptions handles 1050 excluded sessions via temp table without hitting SQLite expression depth limits", async (t) => {
+  const store = tmp(t);
+  const DAY = 86_400_000;
+  const HOUR = 3_600_000;
+  const now = 10 * DAY;
+
+  await store.record(
+    { agent: "claude", sessionId: "excluded-stale", type: "stopped", at: now - 5 * DAY },
+    { autoSubscribe: "session_start" },
+  );
+  await store.record(
+    { agent: "claude", sessionId: "excluded-done", type: "completed", at: now - 30 * HOUR },
+    { autoSubscribe: "session_start" },
+  );
+  await store.record(
+    { agent: "claude", sessionId: "pruned-stale", type: "stopped", at: now - 5 * DAY },
+    { autoSubscribe: "session_start" },
+  );
+  await store.record(
+    { agent: "claude", sessionId: "archived-done", type: "completed", at: now - 30 * HOUR },
+    { autoSubscribe: "session_start" },
+  );
+
+  const exclude = [
+    ...Array.from({ length: 1048 }, (_, index) => ({ agent: "codex", sessionId: `recovering-${index}` })),
+    { agent: "claude", sessionId: "excluded-stale" },
+    { agent: "claude", sessionId: "excluded-done" },
+  ];
+  assert.equal(exclude.length, 1050);
+
+  const result = await store.pruneInactiveSubscriptions({ autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 }, now, {
+    exclude,
+  });
+  assert.deepEqual(result, { unsubscribed: 1, archivedDone: 1 });
+
+  assert.equal((await store.get("claude", "excluded-stale"))!.subscribed, true);
+  const excludedDone = (await store.get("claude", "excluded-done"))!;
+  assert.equal(excludedDone.subscribed, true);
+  assert.equal(excludedDone.handledAt, null);
+
+  assert.equal((await store.get("claude", "pruned-stale"))!.subscribed, false);
+  const archivedDone = (await store.get("claude", "archived-done"))!;
+  assert.equal(archivedDone.subscribed, true);
+  assert.equal(archivedDone.handledAt, now);
 });

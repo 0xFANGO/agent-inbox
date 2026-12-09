@@ -284,6 +284,87 @@ test("two-pass transcript recovery protects bootstrapping sessions from pruning 
   assert.equal((await store.get("codex", "s"))!.subscribed, true);
 });
 
+test("first-pass snapshot ingest and cursor read failures protect the session from pruning until recovery succeeds", async (t) => {
+  const directory = tempDir(t);
+  const path = join(directory, "first-pass.jsonl");
+  const DAY = 86_400_000;
+  const now = 10 * DAY;
+  const staleAt = now - 5 * DAY;
+
+  writeFileSync(
+    path,
+    row(1000, "session_meta", { id: "s", originator: "codex_app" }) +
+      row(2000, "event_msg", { type: "task_started", turn_id: "t" }) +
+      question(3000, "first-pass-q") +
+      row(4000, "event_msg", { type: "task_complete", turn_id: "t" }),
+  );
+
+  const store = new Store(join(directory, "db.sqlite"));
+  await store.record(
+    { agent: "codex", sessionId: "s", type: "stopped", at: staleAt, transcriptPath: path },
+    { autoSubscribe: "session_start" },
+  );
+  // Also record a stale subscribed session with no transcript path on disk and no bootstrapping cursor
+  await store.record(
+    { agent: "codex", sessionId: "no-transcript", type: "stopped", at: staleAt },
+    { autoSubscribe: "session_start" },
+  );
+
+  const engine = new EventEngine(store, () => ({ ...DEFAULT_CONFIG, notifications: false }));
+  const errors: string[] = [];
+  const collector = new TranscriptCollector(
+    engine,
+    () => [{ ...codexAdapter, source: { ...codexAdapter.source!, locateTranscript: async () => undefined } }],
+    (message) => errors.push(message),
+  );
+
+  // 1. First-pass failure during snapshot engine.ingest (before any cursor is written)
+  const originalIngest = engine.ingest.bind(engine);
+  engine.ingest = async () => {
+    throw new Error("simulated first-pass snapshot ingest failure");
+  };
+  const failedIngestPass = await collector.poll();
+  engine.ingest = originalIngest;
+
+  assert.equal(errors.length, 1);
+  assert.deepEqual(
+    failedIngestPass.recovering,
+    [{ agent: "codex", sessionId: "s" }],
+    "first-pass ingest error marks 's' recovering while 'no-transcript' without bootstrapping cursor is not protected indefinitely",
+  );
+  assert.equal((await store.get("codex", "s"))!.status, "ready");
+
+  // 2. First-pass failure during readCursor also keeps 's' in recovering
+  const originalReadCursor = store.readCursor.bind(store);
+  store.readCursor = async () => {
+    throw new Error("simulated first-pass readCursor failure");
+  };
+  const failedReadPass = await collector.poll();
+  store.readCursor = originalReadCursor;
+
+  assert.equal(errors.length, 2);
+  assert.deepEqual(failedReadPass.recovering, [{ agent: "codex", sessionId: "s" }]);
+
+  // 3. Pruning with { exclude: failedIngestPass.recovering } protects 's' while pruning 'no-transcript'
+  const pruned = await store.pruneInactiveSubscriptions({ autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 }, now, {
+    exclude: failedIngestPass.recovering,
+  });
+  assert.deepEqual(pruned, { unsubscribed: 1, archivedDone: 0 });
+  assert.equal((await store.get("codex", "s"))!.subscribed, true);
+  assert.equal((await store.get("codex", "no-transcript"))!.subscribed, false);
+
+  // 4. Next clean poll finishes recovery and persists needs_input on the session row
+  const cleanPass = await collector.poll();
+  assert.deepEqual(cleanPass.recovering, []);
+  const recovered = (await store.get("codex", "s"))!;
+  assert.equal(recovered.status, "needs_input");
+  assert.equal(recovered.subscribed, true);
+  assert.deepEqual(
+    recovered.state!.pending.map((p) => p.id),
+    ["first-pass-q:0"],
+  );
+});
+
 test("Claude recoverable API retry errors do not become permanent user attention", async (t) => {
   const directory = tempDir(t),
     path = join(directory, "retry.jsonl");

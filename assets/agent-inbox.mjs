@@ -656,6 +656,7 @@ var TranscriptCollector = class {
       if (!source2) continue;
       const key2 = `${session.agent}:${session.sessionId}`;
       let previous;
+      let bootstrapComplete = false;
       try {
         let path = session.transcriptPath;
         if (!path || !readable(path)) {
@@ -663,6 +664,7 @@ var TranscriptCollector = class {
             previous = await this.engine.store.readCursor(
               `transcript:v2:${key2}:${session.transcriptPath}`
             );
+            bootstrapComplete = previous !== void 0 && !previous.bootstrapping;
           }
           if (Date.now() - (this.lookups.get(key2) ?? 0) < 3e4) {
             if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
@@ -675,12 +677,15 @@ var TranscriptCollector = class {
           if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
           continue;
         }
+        bootstrapComplete = false;
         if (path !== session.transcriptPath)
           await this.engine.store.attachTranscript(session.agent, session.sessionId, path);
         const cursorKey = `transcript:v2:${key2}:${path}`;
         previous = await this.engine.store.readCursor(cursorKey);
+        bootstrapComplete = previous !== void 0 && !previous.bootstrapping;
         for (let chunk = 0; chunk < maxChunks; chunk++) {
           const batch = readTranscriptBatch(path, previous, true, true);
+          if (batch.cursor.bootstrapping) bootstrapComplete = false;
           let snapshot = batch.cursor.snapshot;
           for (const { entry, offset } of batch.records) {
             for (const [index, event2] of source2.parse(entry, session, batch.cursor.context).entries()) {
@@ -717,15 +722,16 @@ var TranscriptCollector = class {
             batch.cursor.bootstrapEnd = void 0;
           } else if (batch.cursor.bootstrapping) batch.cursor.snapshot = snapshot;
           await this.engine.store.writeCursor(cursorKey, batch.cursor);
+          bootstrapComplete = !batch.cursor.bootstrapping;
           const advanced = batch.cursor.offset !== previous?.offset;
           previous = batch.cursor;
           if (batch.atEnd || !advanced) break;
         }
-        if (previous?.bootstrapping) {
+        if (!bootstrapComplete) {
           recovering.push({ agent: session.agent, sessionId: session.sessionId });
         }
       } catch (error) {
-        if (previous?.bootstrapping) {
+        if (!bootstrapComplete) {
           recovering.push({ agent: session.agent, sessionId: session.sessionId });
         }
         this.onError(`collector ${key2}: ${String(error)}`);
@@ -1318,6 +1324,7 @@ function values(s3) {
     q(s3.revision ?? 0)
   ].join(", ");
 }
+var SUBSCRIBED_AT_MIGRATION_KEY = "migration:subscribed_at_v1";
 var Store = class {
   constructor(path = DB_PATH) {
     this.path = path;
@@ -1332,9 +1339,15 @@ var Store = class {
     return this.ready;
   }
   async initialize() {
-    await exec(this.path, "PRAGMA journal_mode=WAL;");
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await exec(this.path, "PRAGMA journal_mode=WAL;");
+        break;
+      } catch (error) {
+        if (attempt === 3 || !/database is locked/i.test(String(error))) throw error;
+      }
+    }
     await exec(this.path, SCHEMA);
-    let addedSubscribedAt = false;
     for (const [name, declaration] of [
       ["state", "TEXT NOT NULL DEFAULT '{}'"],
       ["revision", "INTEGER NOT NULL DEFAULT 0"],
@@ -1345,18 +1358,16 @@ var Store = class {
       if (columns.some((column) => column.name === name)) continue;
       try {
         await exec(this.path, `ALTER TABLE sessions ADD COLUMN ${name} ${declaration};`);
-        if (name === "subscribed_at") addedSubscribedAt = true;
       } catch (error) {
         const current = await exec(this.path, "PRAGMA table_info(sessions);");
         if (!current.some((column) => column.name === name)) throw error;
       }
     }
-    if (addedSubscribedAt) {
-      await exec(
-        this.path,
-        `UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END WHERE subscribed=1 AND subscribed_at IS NULL;`
-      );
-    }
+    const migrationKey = q(SUBSCRIBED_AT_MIGRATION_KEY);
+    await exec(
+      this.path,
+      `BEGIN IMMEDIATE; UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END WHERE subscribed=1 AND subscribed_at IS NULL AND NOT EXISTS (SELECT 1 FROM source_cursors WHERE key=${migrationKey}); INSERT OR IGNORE INTO source_cursors (key, value) VALUES (${migrationKey}, ${q(JSON.stringify("done"))}); COMMIT;`
+    );
     await exec(
       this.path,
       "UPDATE sessions SET status='ready', revision=revision+1 WHERE agent IN ('claude','codex') AND status='done' AND state='{}';"
@@ -1506,13 +1517,23 @@ var Store = class {
       return { unsubscribed: 0, archivedDone: 0 };
     }
     const excluded = (options?.exclude ?? []).filter((item) => item.agent && item.sessionId);
-    const excludeSql = excluded.length ? `AND NOT (${excluded.map((item) => `(agent=${q(item.agent)} AND session_id=${q(item.sessionId)})`).join(" OR ")}) ` : "";
+    let excludeSetupSql = "";
+    let excludeFilterSql = "";
+    if (excluded.length > 0) {
+      const inserts = [];
+      for (let index = 0; index < excluded.length; index += 200) {
+        const valuesSql = excluded.slice(index, index + 200).map((item) => `(${q(item.agent)}, ${q(item.sessionId)})`).join(", ");
+        inserts.push(`INSERT OR IGNORE INTO prune_excluded (agent, session_id) VALUES ${valuesSql}; `);
+      }
+      excludeSetupSql = `CREATE TEMP TABLE prune_excluded (agent TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (agent, session_id)); ` + inserts.join("");
+      excludeFilterSql = `AND NOT EXISTS (SELECT 1 FROM prune_excluded e WHERE e.agent = sessions.agent AND e.session_id = sessions.session_id) `;
+    }
     const unsubscribeCutoff = Math.floor(now - days * 864e5);
     const rawDoneHours = config.autoArchiveDoneHours ?? 24;
     const doneHours = Number.isFinite(rawDoneHours) ? rawDoneHours : 24;
-    const archiveSql = doneHours > 0 ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` + excludeSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 36e5))}; SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;` : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
+    const archiveSql = doneHours > 0 ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` + excludeFilterSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 36e5))}; SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;` : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
     const rows = await this.run(
-      `BEGIN IMMEDIATE; UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` + excludeSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` + archiveSql + ` COMMIT;`
+      `BEGIN IMMEDIATE; ` + excludeSetupSql + `UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` + excludeFilterSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` + archiveSql + ` COMMIT;`
     );
     return {
       unsubscribed: rows[0]?.unsubscribed ?? 0,
