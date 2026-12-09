@@ -670,8 +670,8 @@ var TranscriptCollector = class {
             if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
             continue;
           }
-          this.lookups.set(key2, Date.now());
           path = await adapter?.source?.locateTranscript?.(session) ?? "";
+          this.lookups.set(key2, Date.now());
         }
         if (!path) {
           if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
