@@ -211,6 +211,79 @@ test("bootstrap finds an unanswered async question before a multi-megabyte tool 
   assert.equal(session.state!.phase, "ready");
 });
 
+test("two-pass transcript recovery protects bootstrapping sessions from pruning until needs_input is persisted", async (t) => {
+  const directory = tempDir(t);
+  const path = join(directory, "multi-pass.jsonl");
+  const DAY = 86_400_000;
+  const now = 10 * DAY;
+  const staleAt = now - 5 * DAY;
+
+  writeFileSync(
+    path,
+    row(1000, "session_meta", { id: "s", originator: "codex_app" }) +
+      row(2000, "event_msg", { type: "task_started", turn_id: "t" }) +
+      question(3000, "early") +
+      row(4000, "response_item", {
+        type: "custom_tool_call_output",
+        call_id: "big-output",
+        output: "x".repeat(2 * 1024 * 1024 + 512 * 1024),
+      }) +
+      row(5000, "event_msg", { type: "task_complete", turn_id: "t" }),
+  );
+
+  const store = new Store(join(directory, "db.sqlite"));
+  await store.record(
+    { agent: "codex", sessionId: "s", type: "stopped", at: staleAt, transcriptPath: path },
+    { autoSubscribe: "session_start" },
+  );
+  const errors: string[] = [];
+  const collector = new TranscriptCollector(
+    new EventEngine(store, () => ({ ...DEFAULT_CONFIG, notifications: false })),
+    () => [codexAdapter],
+    (message) => errors.push(message),
+  );
+
+  // Pass 1 (maxChunks=1): bootstrap is still in progress, so DB row is still 'ready' and >3 days old
+  const pass1 = await collector.poll(1);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(pass1.recovering, [{ agent: "codex", sessionId: "s" }]);
+  assert.equal((await store.get("codex", "s"))!.status, "ready");
+
+  // Transient error while previous.bootstrapping is true must still report the session as recovering
+  const originalWriteCursor = store.writeCursor.bind(store);
+  store.writeCursor = async () => {
+    throw new Error("simulated cursor write failure");
+  };
+  const erroredPass = await collector.poll(1);
+  store.writeCursor = originalWriteCursor;
+  assert.equal(errors.length, 1);
+  assert.deepEqual(erroredPass.recovering, [{ agent: "codex", sessionId: "s" }]);
+
+  // Pruning with { exclude: pass1.recovering } must keep the recovering session subscribed
+  const prunedDuringBootstrap = await store.pruneInactiveSubscriptions(
+    { autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 },
+    now,
+    { exclude: pass1.recovering },
+  );
+  assert.deepEqual(prunedDuringBootstrap, { unsubscribed: 0, archivedDone: 0 });
+  assert.equal((await store.get("codex", "s"))!.subscribed, true);
+
+  // Pass 2 finishes recovery, commits the snapshot as needs_input, and clears recovering
+  const pass2 = await collector.poll();
+  assert.deepEqual(pass2.recovering, []);
+  const recovered = (await store.get("codex", "s"))!;
+  assert.equal(recovered.status, "needs_input");
+  assert.equal(recovered.subscribed, true);
+
+  // Subsequent pruning with no exclusions still retains the session because status is now needs_input
+  const prunedAfterBootstrap = await store.pruneInactiveSubscriptions(
+    { autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 },
+    now,
+  );
+  assert.deepEqual(prunedAfterBootstrap, { unsubscribed: 0, archivedDone: 0 });
+  assert.equal((await store.get("codex", "s"))!.subscribed, true);
+});
+
 test("Claude recoverable API retry errors do not become permanent user attention", async (t) => {
   const directory = tempDir(t),
     path = join(directory, "retry.jsonl");

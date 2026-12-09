@@ -206,9 +206,9 @@ async function watch(once = false) {
   try {
     do {
       try {
-        await collector.poll();
+        const polled = await collector.poll();
         const config = readConfig();
-        await store.pruneInactiveSubscriptions(config);
+        await store.pruneInactiveSubscriptions(config, Date.now(), { exclude: polled.recovering });
         await titles.refresh(await store.subscribed());
         await deliverNotifications(store, config);
       } catch (error) {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import { DEFAULT_CONFIG } from "../src/core/config";
-import { Session } from "../src/core/types";
+import { Config, Session } from "../src/core/types";
 import { tempDir } from "./helpers";
 
 // Exercise the real Raycast entry points, replacing only the unavailable host APIs.
@@ -18,15 +18,71 @@ const code = buildSync({
       export { subscribeCurrent } from "./src/lib/subscribe-current";
       export { store, refreshSessionTitles, notificationJump } from "./src/lib/sessions";
       export { readCodexDesktopSessions } from "./src/lib/codex-desktop";
+      export { useNotificationJump } from "./src/inbox";
     `,
     resolveDir: process.cwd(),
   },
   bundle: true,
   platform: "node",
   format: "cjs",
-  external: ["@raycast/api", "@raycast/utils"],
+  external: ["@raycast/api", "@raycast/utils", "react", "react/jsx-runtime"],
   write: false,
 }).outputFiles[0].text;
+
+function createHookRunner() {
+  const slots: Array<{ current?: unknown; deps?: readonly unknown[]; cleanup?: (() => void) | void }> = [];
+  let cursor = 0;
+  let pendingEffects: Array<() => void> = [];
+
+  const react = {
+    useRef<T>(initial: T) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { current: initial };
+      return slots[index] as { current: T };
+    },
+    useState<T>(initial: T) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { current: initial };
+      return [
+        slots[index].current as T,
+        (next: T) => {
+          slots[index].current = next;
+        },
+      ] as const;
+    },
+    useEffect(effect: () => (() => void) | void, deps?: readonly unknown[]) {
+      const index = cursor++;
+      const prev = slots[index];
+      const changed =
+        !prev ||
+        !deps ||
+        !prev.deps ||
+        deps.length !== prev.deps.length ||
+        deps.some((dep, i) => !Object.is(dep, prev.deps![i]));
+      if (changed) {
+        pendingEffects.push(() => {
+          if (typeof prev?.cleanup === "function") prev.cleanup();
+          const cleanup = effect();
+          slots[index] = { deps, cleanup };
+        });
+      }
+    },
+    createElement: () => null,
+    Fragment: "Fragment",
+  };
+  const jsxRuntime = { jsx: () => null, jsxs: () => null, Fragment: "Fragment" };
+
+  return {
+    react,
+    jsxRuntime,
+    render(fn: () => void) {
+      cursor = 0;
+      pendingEffects = [];
+      fn();
+      for (const run of pendingEffects) run();
+    },
+  };
+}
 
 function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Promise<unknown[]> = async () => []) {
   const root = tempDir(t);
@@ -41,6 +97,7 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
   const alerts: { title: string; message?: string }[] = [];
   let confirmResult = true;
   let closes = 0;
+  const hooks = createHookRunner();
   const api = {
     environment: { assetsPath: join(root, "assets"), ownerOrAuthorName: "test", extensionName: "agent-inbox" },
     getPreferenceValues: () => ({
@@ -52,7 +109,21 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
       autoUnsubscribeDays: "3",
     }),
     Alert: { ActionStyle: { Default: "default", Destructive: "destructive", Cancel: "cancel" } },
-    Icon: { ArrowNe: "arrow-ne" },
+    Color: { Blue: "blue", Green: "green", Orange: "orange", Red: "red", SecondaryText: "secondary" },
+    Icon: {
+      ArrowClockwise: "arrow-clockwise",
+      ArrowNe: "arrow-ne",
+      Bell: "bell",
+      BellDisabled: "bell-disabled",
+      Checkmark: "checkmark",
+      CircleFilled: "circle-filled",
+      Cloud: "cloud",
+      List: "list",
+      Plug: "plug",
+      Sidebar: "sidebar",
+      Tray: "tray",
+    },
+    Keyboard: { Shortcut: { Common: { Refresh: { modifiers: ["cmd"], key: "r" } } } },
     Toast: { Style: { Animated: "animated", Success: "success", Failure: "failure" } },
     showToast: async (options: { style?: string; title: string; message?: string }) => {
       const record = { ...options, hide: () => {} };
@@ -72,6 +143,7 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
   };
   const utils = {
     executeSQL,
+    useCachedPromise: () => ({ data: [], isLoading: false, revalidate: async () => {}, mutate: async () => {} }),
     showFailureToast: async (error: Error, { title }: { title: string }) => {
       failures.push({ error, title });
     },
@@ -80,7 +152,16 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
   runInNewContext(code, {
     module,
     exports: module.exports,
-    require: (id: string) => (id === "@raycast/api" ? api : id === "@raycast/utils" ? utils : requireModule(id)),
+    require: (id: string) =>
+      id === "@raycast/api"
+        ? api
+        : id === "@raycast/utils"
+          ? utils
+          : id === "react"
+            ? hooks.react
+            : id === "react/jsx-runtime"
+              ? hooks.jsxRuntime
+              : requireModule(id),
     process: {
       ...process,
       env: {
@@ -103,6 +184,7 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
     hud,
     toasts,
     alerts,
+    renderHook: hooks.render,
     setConfirmResult: (value: boolean) => {
       confirmResult = value;
     },
@@ -114,6 +196,7 @@ function runtime(t: TestContext, executeSQL: (path: string, sql: string) => Prom
       refreshSessionTitles: typeof import("../src/lib/sessions").refreshSessionTitles;
       notificationJump: typeof import("../src/lib/sessions").notificationJump;
       readCodexDesktopSessions: typeof import("../src/lib/codex-desktop").readCodexDesktopSessions;
+      useNotificationJump: typeof import("../src/inbox").useNotificationJump;
     },
   };
 }
@@ -246,4 +329,36 @@ test("notificationJump jumps directly by default, supports opt-in confirmation, 
   );
   assert.equal(r.alerts.length, 2);
   assert.equal(jumped.length, 2);
+});
+
+test("useNotificationJump ignores re-renders for the same target reference and fires for new notification targets", (t) => {
+  const r = runtime(t);
+  const calls: Array<{ agent: string; sessionId: string }> = [];
+  const jumpStub = async (target: { agent: string; sessionId: string }, _config: Config) => {
+    void _config;
+    calls.push(target);
+  };
+
+  const targetA = { agent: "claude", sessionId: "session-a" };
+  const targetB = { agent: "codex", sessionId: "session-b" };
+  const targetAFreshLaunch = { agent: "claude", sessionId: "session-a" };
+
+  // Initial mount with targetA -> triggers once
+  r.renderHook(() => r.app.useNotificationJump({ jump: targetA }, DEFAULT_CONFIG, jumpStub));
+  assert.deepEqual(calls, [targetA]);
+
+  // Re-render with same targetA ref (both identical config and new config object) -> does NOT re-fire
+  r.renderHook(() => r.app.useNotificationJump({ jump: targetA }, DEFAULT_CONFIG, jumpStub));
+  r.renderHook(() =>
+    r.app.useNotificationJump({ jump: targetA }, { ...DEFAULT_CONFIG, notifications: false }, jumpStub),
+  );
+  assert.deepEqual(calls, [targetA]);
+
+  // Mounted Inbox receives new targetB from a second notification click -> triggers 2nd call
+  r.renderHook(() => r.app.useNotificationJump({ jump: targetB }, DEFAULT_CONFIG, jumpStub));
+  assert.deepEqual(calls, [targetA, targetB]);
+
+  // Fresh notification launch for session-a produces a new target object reference -> triggers 3rd call
+  r.renderHook(() => r.app.useNotificationJump({ jump: targetAFreshLaunch }, DEFAULT_CONFIG, jumpStub));
+  assert.deepEqual(calls, [targetA, targetB, targetAFreshLaunch]);
 });

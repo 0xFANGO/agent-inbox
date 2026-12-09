@@ -647,26 +647,39 @@ var TranscriptCollector = class {
   adapters;
   onError;
   lookups = /* @__PURE__ */ new Map();
-  async poll() {
+  async poll(maxChunks = 32) {
+    const recovering = [];
     const adapters = new Map(this.adapters().map((adapter) => [adapter.id, adapter]));
     for (const session of await this.engine.store.subscribed()) {
       const adapter = adapters.get(session.agent);
       const source2 = adapter?.source?.transcript;
       if (!source2) continue;
       const key2 = `${session.agent}:${session.sessionId}`;
+      let previous;
       try {
         let path = session.transcriptPath;
         if (!path || !readable(path)) {
-          if (Date.now() - (this.lookups.get(key2) ?? 0) < 3e4) continue;
+          if (session.transcriptPath) {
+            previous = await this.engine.store.readCursor(
+              `transcript:v2:${key2}:${session.transcriptPath}`
+            );
+          }
+          if (Date.now() - (this.lookups.get(key2) ?? 0) < 3e4) {
+            if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+            continue;
+          }
           this.lookups.set(key2, Date.now());
           path = await adapter?.source?.locateTranscript?.(session) ?? "";
         }
-        if (!path) continue;
+        if (!path) {
+          if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+          continue;
+        }
         if (path !== session.transcriptPath)
           await this.engine.store.attachTranscript(session.agent, session.sessionId, path);
         const cursorKey = `transcript:v2:${key2}:${path}`;
-        let previous = await this.engine.store.readCursor(cursorKey);
-        for (let chunk = 0; chunk < 32; chunk++) {
+        previous = await this.engine.store.readCursor(cursorKey);
+        for (let chunk = 0; chunk < maxChunks; chunk++) {
           const batch = readTranscriptBatch(path, previous, true, true);
           let snapshot = batch.cursor.snapshot;
           for (const { entry, offset } of batch.records) {
@@ -708,10 +721,17 @@ var TranscriptCollector = class {
           previous = batch.cursor;
           if (batch.atEnd || !advanced) break;
         }
+        if (previous?.bootstrapping) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
       } catch (error) {
+        if (previous?.bootstrapping) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
         this.onError(`collector ${key2}: ${String(error)}`);
       }
     }
+    return { recovering };
   }
 };
 function readable(path) {
@@ -1314,6 +1334,7 @@ var Store = class {
   async initialize() {
     await exec(this.path, "PRAGMA journal_mode=WAL;");
     await exec(this.path, SCHEMA);
+    let addedSubscribedAt = false;
     for (const [name, declaration] of [
       ["state", "TEXT NOT NULL DEFAULT '{}'"],
       ["revision", "INTEGER NOT NULL DEFAULT 0"],
@@ -1324,10 +1345,17 @@ var Store = class {
       if (columns.some((column) => column.name === name)) continue;
       try {
         await exec(this.path, `ALTER TABLE sessions ADD COLUMN ${name} ${declaration};`);
+        if (name === "subscribed_at") addedSubscribedAt = true;
       } catch (error) {
         const current = await exec(this.path, "PRAGMA table_info(sessions);");
         if (!current.some((column) => column.name === name)) throw error;
       }
+    }
+    if (addedSubscribedAt) {
+      await exec(
+        this.path,
+        `UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END WHERE subscribed=1 AND subscribed_at IS NULL;`
+      );
     }
     await exec(
       this.path,
@@ -1472,17 +1500,19 @@ var Store = class {
       ]);
   }
   /** Prune stale non-waiting subscriptions and auto-archive older completed sessions. */
-  async pruneInactiveSubscriptions(config, now = Date.now()) {
+  async pruneInactiveSubscriptions(config, now = Date.now(), options) {
     const days = config.autoUnsubscribeDays;
     if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(now)) {
       return { unsubscribed: 0, archivedDone: 0 };
     }
+    const excluded = (options?.exclude ?? []).filter((item) => item.agent && item.sessionId);
+    const excludeSql = excluded.length ? `AND NOT (${excluded.map((item) => `(agent=${q(item.agent)} AND session_id=${q(item.sessionId)})`).join(" OR ")}) ` : "";
     const unsubscribeCutoff = Math.floor(now - days * 864e5);
     const rawDoneHours = config.autoArchiveDoneHours ?? 24;
     const doneHours = Number.isFinite(rawDoneHours) ? rawDoneHours : 24;
-    const archiveSql = doneHours > 0 ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 36e5))}; SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;` : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
+    const archiveSql = doneHours > 0 ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` + excludeSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 36e5))}; SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;` : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
     const rows = await this.run(
-      `BEGIN IMMEDIATE; UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` + archiveSql + ` COMMIT;`
+      `BEGIN IMMEDIATE; UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` + excludeSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` + archiveSql + ` COMMIT;`
     );
     return {
       unsubscribed: rows[0]?.unsubscribed ?? 0,
@@ -2773,9 +2803,9 @@ async function watch(once = false) {
   try {
     do {
       try {
-        await collector.poll();
+        const polled = await collector.poll();
         const config = readConfig();
-        await store.pruneInactiveSubscriptions(config);
+        await store.pruneInactiveSubscriptions(config, Date.now(), { exclude: polled.recovering });
         await titles.refresh(await store.subscribed());
         await deliverNotifications(store, config);
       } catch (error) {

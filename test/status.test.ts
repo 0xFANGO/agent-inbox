@@ -267,6 +267,31 @@ test("groupSessions groups 12+ sessions across projects, disambiguates basenames
   assert.deepEqual(groupSessions([], "none"), []);
 });
 
+test("groupSessions preserves non-blank directory whitespace in project paths", () => {
+  const s1: Session = {
+    ...run([ev("started", { sessionId: "plain", cwd: "/work/demo", at: 200 })]),
+    updatedAt: 200,
+  };
+  const s2: Session = {
+    ...run([ev("started", { sessionId: "trailing-space", cwd: "/work/demo ", at: 100 })]),
+    updatedAt: 100,
+  };
+  const s3: Session = {
+    ...run([ev("started", { sessionId: "blank-cwd", cwd: "   ", at: 50 })]),
+    updatedAt: 50,
+  };
+
+  const groups = groupSessions([s1, s2, s3], "project");
+  assert.deepEqual(
+    groups.map((g) => ({ id: g.id, title: g.title, ids: g.sessions.map((s) => s.sessionId) })),
+    [
+      { id: "project:/work/demo", title: "demo", ids: ["plain"] },
+      { id: "project:/work/demo ", title: "demo ", ids: ["trailing-space"] },
+      { id: "project:__none__", title: "No Project", ids: ["blank-cwd"] },
+    ],
+  );
+});
+
 test("applyEvent supports autoSubscribe modes while respecting manual unsubscribe and transcript sources", () => {
   // "off" or omitted leaves new sessions unsubscribed
   const offStart = applyEvent(undefined, ev("started", { at: 100 }), { autoSubscribe: "off" })!;

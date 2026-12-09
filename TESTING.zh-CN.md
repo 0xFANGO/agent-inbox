@@ -8,15 +8,15 @@
 
 ### 自动验证
 
-- `npm run check`：**174 项测试通过**，无失败或跳过；TypeScript（`tsc --noEmit`）、ESLint、Prettier、辅助 CLI 打包（`assets/agent-inbox.mjs`）与 Raycast 发布构建（`ray build -e dist`）全部通过。
+- `npm run check`：**178 项测试通过**，无失败或跳过；TypeScript（`tsc --noEmit`）、ESLint、Prettier、辅助 CLI 打包（`assets/agent-inbox.mjs`）与 Raycast 发布构建（`ray build -e dist`）全部通过。
 - `npm run lint`：Raycast 清单、偏好设置 schema、图标、metadata、ESLint 与 Prettier 校验通过（`ray lint`）。
 - `npm run bundle`：验证可安装包（`dist/agent-inbox.rayext`）生成通过，并在重新构建后确认 `git diff --exit-code -- assets/agent-inbox.mjs` 无差异。
 - 新增单测与运行时回归覆盖：
-  - 点击通知默认直接跳转（`confirmNotificationJump: false`）、开启确认弹窗后的确认与取消分支（`confirmNotificationJump: true`）、跳转前 Claude 桌面元数据补全，以及目标会话不存在时的失败提示。
-  - `All Sessions` 按项目、按代理与不分组（`project`、`agent`、`none`）展示，覆盖跨多项目 10+ 会话排序、同名项目目录通过 `tildify(cwd)` 消歧、空 `cwd` 归入 `"No Project"` 的排序规则，以及分组副标题中的待处理计数。
-  - 新本地会话自动订阅模式（`off`、`first_message`、`session_start`）、手动取消订阅后的粘性保护（`manual_unsubscribed` 不会被后续消息覆盖）、转录快照排除规则，以及保留旧数据的 SQLite schema 迁移。
-  - `Store.pruneInactiveSubscriptions` 与 `agent-inbox watch --once`：超过 `autoUnsubscribeDays` 未活动且非等待输入的会话自动取消订阅、`needs_input` 会话无论闲置多久均予保留、手动订阅旧历史会话后基于 `subscribedAt` 予以保留、纯云端会话（`updatedAt === 0`）保留、已完成（`done`）会话满 24 小时自动归档，以及 `autoUnsubscribeDays` 为 `0` 时停用清理。
-- 隔离临时 `AGENT_INBOX_HOME` 下的 CLI 冒烟测试（同时隔离 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 与 `AGENT_INBOX_CLAUDE_DESKTOP_ROOT`，不触碰真实 `~/.sessions`）：端到端执行 `assets/agent-inbox.mjs` 的 `hook claude`（`SessionStart` + `UserPromptSubmit`）、`hook codex`（`SessionStart` + `UserPromptSubmit`）、`event --type completed`、`watch --once` 与 `list --json`，验证 `off`、`session_start`、`first_message`、`manual_unsubscribed` 粘性、闲置自动取消订阅、`needs_input` 保留以及 `done` 会话自动归档。
+  - 点击通知默认直接跳转（`confirmNotificationJump: false`）、开启确认弹窗后的确认与取消分支（`confirmNotificationJump: true`）、跳转前 Claude 桌面元数据补全、目标会话不存在时的失败提示，以及已挂载 `Inbox` 在普通重渲染时不重复触发跳转、收到后续新通知目标引用时继续正常跳转。
+  - `All Sessions` 按项目、按代理与不分组（`project`、`agent`、`none`）展示，覆盖跨多项目 10+ 会话排序、同名项目目录通过 `tildify(cwd)` 消歧、保留非空白目录路径中的空格、空 `cwd` 归入 `"No Project"` 的排序规则，以及分组副标题中的待处理计数。
+  - 新本地会话自动订阅模式（`off`、`first_message`、`session_start`）、手动取消订阅后的粘性保护（`manual_unsubscribed` 不会被后续消息覆盖）、自动清理退订（`auto_unsubscribed`）会话在收到新合格 Hook 事件时恢复自动订阅、转录快照排除规则，以及保留原始 `updated_at` 并为既有已订阅行写入一次性 `subscribed_at` 迁移宽限时间的 SQLite schema 迁移。
+  - `Store.pruneInactiveSubscriptions`、`TranscriptCollector.poll` 与 `agent-inbox watch --once`：保护仍处于多轮首次 transcript 恢复（`bootstrapping === true`）中的会话不被提前清理直至未回答 `needs_input` 落库、超过 `autoUnsubscribeDays` 未活动且非等待输入的会话自动取消订阅、`needs_input` 会话无论闲置多久均予保留、手动订阅旧历史会话后基于 `subscribedAt` 予以保留、纯云端会话（`updatedAt === 0`）保留、已完成（`done`）会话满 24 小时自动归档（当两个期限重合如 `1 Day` / 24 小时时，不活跃自动退订优先），以及 `autoUnsubscribeDays` 为 `0` 时停用清理。
+- 仓库内 CLI 生命周期测试（`test/cli.test.ts`）与隔离临时 `AGENT_INBOX_HOME` 下的 CLI 冒烟测试（同时隔离 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 与 `AGENT_INBOX_CLAUDE_DESKTOP_ROOT`，不触碰真实 `~/.sessions`）：端到端执行 `assets/agent-inbox.mjs` 的 `hook claude`（`SessionStart` + `UserPromptSubmit`）、`hook codex`（`SessionStart` + `UserPromptSubmit`）、`event --type completed`、`watch --once` 与 `list --json`，验证 `off`、`session_start`、`first_message`、独立进程 Hook 调用下的 `manual_unsubscribed` 粘性、`auto_unsubscribed` 会话在收到新 Hook 事件时自动重新订阅、闲置自动取消订阅、`needs_input` 保留以及 `done` 会话自动归档。
 
 ### 本次更新待执行的实机检查
 

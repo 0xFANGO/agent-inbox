@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Store } from "../src/core/db";
 import { tempDir } from "./helpers";
 
 const CLI = join(process.cwd(), "assets", "agent-inbox.mjs");
@@ -183,7 +184,7 @@ test("Codex notify forwards the original payload and arguments even if recording
   assert.deepEqual(JSON.parse(readFileSync(capture, "utf8")), ["space and 'quote'", payload]);
 });
 
-test("CLI hooks and watch --once honor autoSubscribe modes and prune inactive or completed sessions", (t) => {
+test("CLI hooks and watch --once honor autoSubscribe modes, manual/auto unsubscribe stickiness, and pruning", async (t) => {
   const root = tempDir(t);
   const home = join(root, "state");
   const claudeDir = join(root, "claude");
@@ -240,6 +241,19 @@ test("CLI hooks and watch --once honor autoSubscribe modes and prune inactive or
   assert.equal(rows.find((r) => r.sessionId === "claude-fm")?.subscribed, true);
   assert.equal(rows.find((r) => r.sessionId === "codex-fm")?.subscribed, true);
 
+  // Manual unsubscribe (manual_unsubscribed) stays unsubscribed when a fresh CLI hook sends UserPromptSubmit
+  const directStore = new Store(join(home, "db.sqlite"));
+  await directStore.setSubscribed("claude", "claude-fm", false);
+  runHook(
+    "claude",
+    { hook_event_name: "UserPromptSubmit", session_id: "claude-fm", cwd: "/work/alpha", prompt: "Follow-up prompt" },
+    "%11",
+  );
+  rows = listRows();
+  const manualUnsub = rows.find((r) => r.sessionId === "claude-fm")!;
+  assert.equal(manualUnsub.subscribed, false);
+  assert.equal(manualUnsub.subscriptionOrigin, "manual_unsubscribed");
+
   // 2. autoSubscribe: "session_start" subscribes immediately on SessionStart
   setConfig({ autoSubscribe: "session_start", autoUnsubscribeDays: 3 });
   runHook("claude", { hook_event_name: "SessionStart", session_id: "claude-ss", cwd: "/work/beta" }, "%13");
@@ -248,13 +262,13 @@ test("CLI hooks and watch --once honor autoSubscribe modes and prune inactive or
   assert.equal(rows.find((r) => r.sessionId === "claude-ss")?.subscribed, true);
   assert.equal(rows.find((r) => r.sessionId === "codex-ss")?.subscribed, true);
 
-  // 3. Seed inactive non-waiting, inactive waiting, and 30h-old completed sessions, then run watch --once
+  // 3. Seed inactive non-waiting Claude session, inactive waiting session, and 30h-old completed session, then run watch --once
   const now = Date.now();
   const DAY = 86_400_000;
   const HOUR = 3_600_000;
   execFileSync(
     process.execPath,
-    [CLI, "event", "--agent", "custom", "--session", "old-stopped", "--type", "stopped", "--at", String(now - 5 * DAY)],
+    [CLI, "event", "--agent", "claude", "--session", "old-stopped", "--type", "stopped", "--at", String(now - 5 * DAY)],
     { env: { ...env, TMUX: "/tmp/tmux-test/default,1,0", TMUX_PANE: "%15" } },
   );
   execFileSync(
@@ -303,4 +317,15 @@ test("CLI hooks and watch --once honor autoSubscribe modes and prune inactive or
   const doneYesterday = rows.find((r) => r.sessionId === "done-yesterday")!;
   assert.equal(doneYesterday.subscribed, true);
   assert.ok(doneYesterday.handledAt !== null, "completed session older than 1 day should auto-archive");
+
+  // An auto-pruned (auto_unsubscribed) session re-subscribes when a fresh CLI hook sends a new eligible event
+  runHook(
+    "claude",
+    { hook_event_name: "UserPromptSubmit", session_id: "old-stopped", cwd: "/work/beta", prompt: "Resume work" },
+    "%15",
+  );
+  rows = listRows();
+  const resubscribed = rows.find((r) => r.sessionId === "old-stopped")!;
+  assert.equal(resubscribed.subscribed, true);
+  assert.equal(resubscribed.subscriptionOrigin, "auto");
 });

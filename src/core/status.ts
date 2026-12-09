@@ -289,10 +289,9 @@ export function filterSessions(sessions: Session[], filter: SessionFilter): Sess
   return sessions.filter((s) => (filter === "subscribed" ? s.subscribed : s.status === filter));
 }
 
-function normalizeProjectCwd(cwd: string): string {
-  const trimmed = cwd.trim();
-  if (!trimmed) return "";
-  return trimmed.replace(/\/+$/, "") || "/";
+function normalizeProjectPath(cwd: string): string {
+  if (!cwd.trim()) return "";
+  return cwd.replace(/\/+$/, "") || "/";
 }
 
 function groupSubtitle(sessions: Session[]): string {
@@ -342,7 +341,7 @@ export function groupSessions(sessions: Session[], groupBy: SessionGroupBy, fall
 
   const buckets = new Map<string, Session[]>();
   for (const s of sessions) {
-    const norm = normalizeProjectCwd(s.cwd);
+    const norm = normalizeProjectPath(s.cwd);
     const bucket = buckets.get(norm);
     if (bucket) bucket.push(s);
     else buckets.set(norm, [s]);

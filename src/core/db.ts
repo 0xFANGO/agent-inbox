@@ -186,6 +186,7 @@ export class Store {
   private async initialize(): Promise<void> {
     await exec(this.path, "PRAGMA journal_mode=WAL;");
     await exec(this.path, SCHEMA);
+    let addedSubscribedAt = false;
     for (const [name, declaration] of [
       ["state", "TEXT NOT NULL DEFAULT '{}'"],
       ["revision", "INTEGER NOT NULL DEFAULT 0"],
@@ -196,10 +197,17 @@ export class Store {
       if (columns.some((column) => column.name === name)) continue;
       try {
         await exec(this.path, `ALTER TABLE sessions ADD COLUMN ${name} ${declaration};`);
+        if (name === "subscribed_at") addedSubscribedAt = true;
       } catch (error) {
         const current = await exec<{ name: string }>(this.path, "PRAGMA table_info(sessions);");
         if (!current.some((column) => column.name === name)) throw error;
       }
+    }
+    if (addedSubscribedAt) {
+      await exec(
+        this.path,
+        `UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END WHERE subscribed=1 AND subscribed_at IS NULL;`,
+      );
     }
     // Previous releases inferred completion from Stop. Preserve subscriptions/handled state.
     await exec(
@@ -404,11 +412,16 @@ export class Store {
   async pruneInactiveSubscriptions(
     config: Pick<Config, "autoUnsubscribeDays" | "autoArchiveDoneHours">,
     now = Date.now(),
+    options?: { exclude?: ReadonlyArray<{ agent: string; sessionId: string }> },
   ): Promise<{ unsubscribed: number; archivedDone: number }> {
     const days = config.autoUnsubscribeDays;
     if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(now)) {
       return { unsubscribed: 0, archivedDone: 0 };
     }
+    const excluded = (options?.exclude ?? []).filter((item) => item.agent && item.sessionId);
+    const excludeSql = excluded.length
+      ? `AND NOT (${excluded.map((item) => `(agent=${q(item.agent)} AND session_id=${q(item.sessionId)})`).join(" OR ")}) `
+      : "";
     const unsubscribeCutoff = Math.floor(now - days * 86_400_000);
     const rawDoneHours = config.autoArchiveDoneHours ?? 24;
     const doneHours = Number.isFinite(rawDoneHours) ? rawDoneHours : 24;
@@ -416,6 +429,7 @@ export class Store {
       doneHours > 0
         ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 ` +
           `WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` +
+          excludeSql +
           `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 3_600_000))}; ` +
           `SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;`
         : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
@@ -423,6 +437,7 @@ export class Store {
       `BEGIN IMMEDIATE; ` +
         `UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 ` +
         `WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` +
+        excludeSql +
         `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; ` +
         `CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` +
         archiveSql +

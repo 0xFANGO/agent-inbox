@@ -16,7 +16,7 @@ import { SessionDetail } from "./components/SessionDetail";
 import { extensionConfig } from "./lib/env";
 import { activeSessions, jumpBack, notificationJump, store } from "./lib/sessions";
 
-interface JumpContext {
+export interface JumpContext {
   jump?: { agent: string; sessionId: string };
 }
 
@@ -217,14 +217,19 @@ function InboxItem(props: {
 
 /**
  * Clicking a notification opens raycast://…/inbox?context={"jump":{…}}.
- * Jump straight back by default, or ask once when confirmation is enabled.
+ * Track the last handled target reference so re-renders do not re-fire while
+ * subsequent notification clicks on a mounted Inbox trigger a new jump.
  */
-function useNotificationJump(context: JumpContext | undefined, config: Config) {
-  const handled = useRef(false);
+export function useNotificationJump(
+  context: JumpContext | undefined,
+  config: Config,
+  jump: typeof notificationJump = notificationJump,
+) {
+  const handled = useRef<JumpContext["jump"] | undefined>(undefined);
+  const target = context?.jump;
   useEffect(() => {
-    const target = context?.jump;
-    if (!target || handled.current) return;
-    handled.current = true;
-    void notificationJump(target, config);
-  }, [context?.jump?.agent, context?.jump?.sessionId, config]);
+    if (!target || handled.current === target) return;
+    handled.current = target;
+    void jump(target, config);
+  }, [target, config, jump]);
 }

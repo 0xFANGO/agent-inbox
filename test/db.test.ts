@@ -202,19 +202,59 @@ test("archive completed includes recovered history without persisting status or 
 });
 
 test("auto-subscribe integrates with EventEngine, Claude/Codex hooks, manual unsubscribe, silent snapshots, and legacy DB migration", async (t) => {
-  // 1. Existing DB migration preserves legacy rows before subscribed_at and subscription_origin existed
+  // 1. Existing DB migration preserves legacy updated_at and grants a one-time subscribed_at grace timestamp
+  const DAY = 86_400_000;
   const migratedPath = join(tempDir(t), "legacy.sqlite");
+  const tenDaysAgo = Date.now() - 10 * DAY;
   await exec(
     migratedPath,
     "CREATE TABLE sessions (agent TEXT,session_id TEXT,host TEXT,title TEXT,cwd TEXT,status TEXT,attention TEXT,summary TEXT,locator TEXT,subscribed INTEGER,handled_at INTEGER,started_at INTEGER,updated_at INTEGER,transcript_path TEXT,state TEXT NOT NULL DEFAULT '{}',revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(agent,session_id)); " +
-      "INSERT INTO sessions VALUES ('claude','legacy-1','cli','Legacy Session','/work/app','running',NULL,'','{}',1,NULL,10,20,'','{}',2);",
+      `INSERT INTO sessions VALUES ('claude','legacy-1','cli','Legacy Session','/work/app','ready',NULL,'','{}',1,NULL,${tenDaysAgo},${tenDaysAgo},'','{}',2); ` +
+      `INSERT INTO sessions VALUES ('claude','legacy-unsub','cli','Unsubscribed Legacy','/work/app','ready',NULL,'','{}',0,NULL,${tenDaysAgo},${tenDaysAgo},'','{}',1);`,
   );
+  const beforeMigrate = Date.now();
   const migratedStore = new Store(migratedPath);
   const legacyRow = (await migratedStore.get("claude", "legacy-1"))!;
+  const afterMigrate = Date.now();
   assert.equal(legacyRow.subscribed, true);
-  assert.equal(legacyRow.subscribedAt, null);
-  assert.equal(legacyRow.subscriptionOrigin, "");
+  assert.equal(legacyRow.updatedAt, tenDaysAgo, "migration must preserve original updated_at");
+  assert.ok(
+    typeof legacyRow.subscribedAt === "number" &&
+      legacyRow.subscribedAt >= beforeMigrate &&
+      legacyRow.subscribedAt <= afterMigrate,
+  );
+  assert.equal(legacyRow.subscriptionOrigin, "manual");
   assert.equal(legacyRow.title, "Legacy Session");
+
+  const unsubLegacy = (await migratedStore.get("claude", "legacy-unsub"))!;
+  assert.equal(unsubLegacy.subscribed, false);
+  assert.equal(unsubLegacy.subscribedAt, null);
+  assert.equal(unsubLegacy.subscriptionOrigin, "");
+
+  // Survives first pruning right after migration thanks to backfilled subscribedAt
+  assert.deepEqual(
+    await migratedStore.pruneInactiveSubscriptions(
+      { autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 },
+      legacyRow.subscribedAt! + 1000,
+    ),
+    { unsubscribed: 0, archivedDone: 0 },
+  );
+  assert.equal((await migratedStore.get("claude", "legacy-1"))!.subscribed, true);
+
+  // Subsequent Store restart must NOT re-backfill subscribed_at, and row IS pruned >3 days past subscribedAt
+  const reopenedStore = new Store(migratedPath);
+  assert.equal((await reopenedStore.get("claude", "legacy-1"))!.subscribedAt, legacyRow.subscribedAt);
+  assert.deepEqual(
+    await reopenedStore.pruneInactiveSubscriptions(
+      { autoUnsubscribeDays: 3, autoArchiveDoneHours: 24 },
+      legacyRow.subscribedAt! + 3 * DAY + 1,
+    ),
+    { unsubscribed: 1, archivedDone: 0 },
+  );
+  const prunedLegacy = (await reopenedStore.get("claude", "legacy-1"))!;
+  assert.equal(prunedLegacy.subscribed, false);
+  assert.equal(prunedLegacy.subscriptionOrigin, "auto_unsubscribed");
+  assert.equal(prunedLegacy.updatedAt, tenDaysAgo);
 
   // 2. EventEngine + Claude & Codex hook lifecycle across modes
   const store = tmp(t);
@@ -447,4 +487,22 @@ test("pruneInactiveSubscriptions enforces inactivity, needs_input protection, do
   assert.equal((await store.get("claude", "stale-waiting"))!.subscribed, true);
   assert.equal((await store.get("claude", "session_cloud123"))!.subscribed, true);
   assert.ok(secondPass.unsubscribed >= 3);
+});
+
+test("pruneInactiveSubscriptions gives 1-day inactivity unsubscribe precedence over 24-hour completed archive", async (t) => {
+  const store = tmp(t);
+  const HOUR = 3_600_000;
+  const now = 48 * HOUR;
+
+  await store.record(
+    { agent: "claude", sessionId: "done-24h", type: "completed", at: now - 24 * HOUR },
+    { autoSubscribe: "session_start" },
+  );
+
+  const result = await store.pruneInactiveSubscriptions({ autoUnsubscribeDays: 1, autoArchiveDoneHours: 24 }, now);
+  assert.deepEqual(result, { unsubscribed: 1, archivedDone: 0 });
+  const row = (await store.get("claude", "done-24h"))!;
+  assert.equal(row.subscribed, false);
+  assert.equal(row.subscriptionOrigin, "auto_unsubscribed");
+  assert.equal(row.handledAt, null);
 });
