@@ -2,53 +2,49 @@
 
 [English](TESTING.md) | **简体中文**
 
-发布准备检查日期：2026-11-04（Asia/Shanghai）。自动检查、原生界面验收与用户实测分别记录。
+商店状态：已在 Raycast Store 发布，地址为 <https://www.raycast.com/silencerichard/agent-inbox>（`raycast/extensions#33134` 于 2026-11-05 合并）。下文分别记录自动检查、原生界面实测与待执行的实机检查。
 
-## 自动验证
+## 日常体验与多会话生命周期改进 — 2026-12-10
 
-- `npm run check`：**152 项测试通过**，无失败或跳过；TypeScript、ESLint、Prettier、辅助 CLI 与 Raycast 发布构建（`ray build -e dist`）通过。
-- 回归覆盖前台会话身份、终端/tmux 定位、Claude/Codex Hook、请求生命周期、数据库并发、通知取消与重试、历史发现、标题同步和可选全文搜索。
-- 新增 Claude 在 `AskUserQuestion` 后发送通用授权提醒的回归，覆盖倒序到达、对应回答，以及独立授权/额度问题的保留。通用提醒不得重复形成待处理请求，也不得在问题已回答后残留。
-- 跳转单测注入接口，不据此宣称已经打开真实目标窗口。
+### 自动验证
 
-## 原生界面与用户实测
+- `npm run check`：**182 项测试通过**，无失败或跳过；TypeScript（`tsc --noEmit`）、ESLint、Prettier、辅助 CLI 打包（`assets/agent-inbox.mjs`）与 Raycast 发布构建（`ray build -e dist`）全部通过。
+- `npm run lint`：Raycast 清单、偏好设置 schema、图标、metadata、ESLint 与 Prettier 校验通过（`ray lint`）。
+- `npm run bundle`：验证可安装包（`dist/agent-inbox.rayext`）生成通过，并在重新构建后确认 `git diff --exit-code -- assets/agent-inbox.mjs` 无差异。
+- 新增单测与运行时回归覆盖：
+  - 点击通知默认直接跳转（`confirmNotificationJump: false`）、开启确认弹窗后的确认与取消分支（`confirmNotificationJump: true`）、跳转前 Claude 桌面元数据补全、目标会话不存在时的失败提示，以及已挂载 `Inbox` 在普通重渲染时不重复触发跳转、收到后续新通知目标引用时继续正常跳转。
+  - `All Sessions` 按项目、按代理与不分组（`project`、`agent`、`none`）展示，覆盖跨多项目 10+ 会话排序、同名项目目录通过 `tildify(cwd)` 消歧、保留非空白目录路径中的空格、空 `cwd` 归入 `"No Project"` 的排序规则，以及分组副标题中的待处理计数。
+  - 新本地会话自动订阅模式（`off`、`first_message`、`session_start`）、手动取消订阅后的粘性保护（`manual_unsubscribed` 不会被后续消息覆盖）、自动清理退订（`auto_unsubscribed`）会话在收到新合格 Hook 事件时恢复自动订阅、转录快照排除规则，以及原子且崩溃安全的 SQLite 迁移（`migration:subscribed_at_v1`，在并发 `Store` 初始化下仍保留原始 `updated_at` 并为既有已订阅行写入一次性 `subscribed_at` 迁移宽限时间）。
+  - `Store.pruneInactiveSubscriptions`、`TranscriptCollector.poll` 与 `agent-inbox watch --once`：保护仍处于多轮或首轮出错的首次 transcript 恢复（`!bootstrapComplete`，含 `locateTranscript` 临时报错时不写入 30 秒冷却以便下一轮立即重试）中的会话不被提前清理直至未回答 `needs_input` 落库、通过 SQLite 临时表支持大规模排除列表（`1,050+` 会话不触发 SQLite 表达式深度上限）、超过 `autoUnsubscribeDays` 未活动且非等待输入的会话自动取消订阅、`needs_input` 会话无论闲置多久均予保留、手动订阅旧历史会话后基于 `subscribedAt` 予以保留、纯云端会话（`updatedAt === 0`）保留、已完成（`done`）会话满 24 小时自动归档（当两个期限重合如 `1 Day` / 24 小时时，不活跃自动退订优先），以及 `autoUnsubscribeDays` 为 `0` 时停用清理。
+- 仓库内 CLI 生命周期测试（`test/cli.test.ts`）与隔离临时 `AGENT_INBOX_HOME` 下的 CLI 冒烟测试（同时隔离 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 与 `AGENT_INBOX_CLAUDE_DESKTOP_ROOT`，不触碰真实 `~/.sessions`）：端到端执行 `assets/agent-inbox.mjs` 的 `hook claude`（`SessionStart` + `UserPromptSubmit`）、`hook codex`（`SessionStart` + `UserPromptSubmit`）、`event --type completed`、`watch --once` 与 `list --json`，验证 `off`、`session_start`、`first_message`、独立进程 Hook 调用下的 `manual_unsubscribed` 粘性、`auto_unsubscribed` 会话在收到新 Hook 事件时自动重新订阅、闲置自动取消订阅、`needs_input` 保留以及 `done` 会话自动归档。
 
-- Raycast 已加载四个命令；**Subscribe to Current Conversation** 可从根搜索直接运行，并单独设置全局快捷键。
-- 用户确认独立命令可以订阅当前 **Codex 桌面对话**，并在 Subscriptions 按回车返回正确对话。
-- 用户还确认常用终端中可以订阅当前会话，并返回原标签。尚未明确终端应用名称，因此不把这一结果扩展为所有终端均通过。
-- 在原生 Raycast 中检查当前发布构建：Claude 云端行显示云朵，省略长状态说明和未知时间占位，详情仍保留监测限制。此前列表验收覆盖深浅主题和回车 / Command-Return 顺序。
-- 在临时目录启动真实 Claude Code CLI 测试会话，仅开放提问工具，复用已安装的 Agent Inbox Hook 定义。启动、回合结束、结构化问题与回答通过真实 Hook CLI 和本地数据库；通过 Raycast Command-Return 订阅，并看到会话进入 Waiting for You。
-- 修复生命周期后再次提问：结构化问题和通用提醒仅产生一个待处理请求；回答后回到 `ready`，待处理请求清空。验证 Command-D 可以标记测试会话为已处理，并从订阅列表移除；后续状态变化会清除已处理标记。
-- 验证订阅搜索只返回匹配的测试会话。显式启用原生过滤，避免搜索回调关闭 Raycast 默认过滤。验收后已取消订阅并清理临时测试会话。
+### 本次更新待执行的实机检查
 
-## 尚未完成的实机覆盖
+- 在原生 Raycast 界面中核对 `All Sessions` 的按项目 / 按代理 / 平铺分组标题、`Group by` 子菜单与 `⌘G` 切换交互。
+- 在 macOS 通知中心实测点击通知直接跳转（默认关闭 `confirmNotificationJump`）与先弹窗确认（开启 `confirmNotificationJump`）两条路径。
+- 分别在 Terminal、iTerm2、Ghostty 与 tmux 中逐一验证原窗口 / 标签页 / pane 聚焦定位。
 
-- **系统通知送达与通知点击仍未验证。** 已安装 Homebrew `terminal-notifier` 3.1.0，但 `terminal-notifier -diagnose` 显示系统拒绝通知权限。用户选择暂不开启；通知队列会重试，不宣称已成功送达或点击跳转。
-- Terminal、iTerm2、Ghostty 和 tmux 仍需分别注明应用的原标签/pane 验证。自动化工具禁止操作 Terminal 与 Ghostty 窗口，目前可用的实机证据为上述用户常用终端验证。
-- 因此，“系统通知 → 点击 → 原窗口 → 已处理 → 可见菜单栏计数”的完整链路仍待验收。
+---
 
-## 商店素材
+## 首发基线记录 — 2026-11-04 至 2026-11-05
 
-三张截图使用虚构会话、统一暗色主题与背景，尺寸为 2000 × 1250 PNG。素材由原生窗口截图加统一背景组成；本机 Raycast Capture Window 未成功导出。
+### 自动验证（商店首发版本）
 
-提交内容直接放在 Raycast extensions 工作副本的 `extensions/agent-inbox` 目录。提交只包含扩展源码、测试、运行时素材、截图及配套文档；本地开发技能、内部调查笔记、依赖和验收生成文件均不纳入提交。仓库与支持链接指向官方公开仓库，安全报告遵循官方政策。
+- 首发提交（`2026-11-04`）时 `npm run check` 为 **152 项测试通过**，在 `raycast/extensions#33134` 评审更新后依次提升至 **161 项**与 **165 项测试通过**，并于 2026-11-05 合并发布。
+- 基线回归套件覆盖前台会话身份、终端/tmux 定位、终端复用与过期缓存定位、进程/PID 身份、Claude/Codex Hook 解析、转录恢复期间的实时提问（含半行与截断文件）、请求生命周期（含 Claude `AskUserQuestion` 后的通用权限提醒去重）、数据库并发写入、通知取消与重试、本地历史发现、`executeSQL` 目录读取与旧索引回退、标题同步、通过系统 `osascript` 的 AppleScript 参数隔离，以及可选全文搜索。
+- 跳转单测通过注入接口验证调用链，不单独作为真实窗口激活的实机证明。
 
-准备好的源码全新执行 `npm ci`、`npm run check` 和 `npm run lint`，均通过；另已通过 `npm run bundle` 核对可安装包。本地文档/图片链接、四个命令、辅助 CLI 和许可证均已检查。目前尚未在商店发布。
+### 原生界面与用户实测（商店首发版本）
 
-## PR #33134 review 修复 — 2026-11-04
+- Raycast 加载全部四个命令；**Subscribe to Current Conversation** 可从根搜索独立运行并单独绑定全局快捷键。
+- 验证通过独立命令订阅当前 **Codex 桌面对话**，并在 Subscriptions 中按回车回到对应对话。
+- 验证在用户常用终端中订阅当前会话并返回原标签页；由于未逐一标注所有终端应用，Terminal、iTerm2、Ghostty 与 tmux 的分项标签/pane 实测仍单独列出。
+- 在原生 Raycast 中核对深浅主题、回车 / Command-Return 操作顺序与 Claude 云端会话行展示（显示云朵图标、省略冗长不可用状态文案与未知时间占位，详情保留监测说明）。
+- 在临时目录启动真实 Claude Code CLI 会话并通过真实 Hook CLI 与本地 SQLite 数据库验证：启动、回合结束、`AskUserQuestion` 与通用提醒合并去重、`Command-Return` 订阅、进入 `Waiting for You`、回答后回到 `ready`、`Command-D` 标记已处理生命周期，以及列表原生搜索过滤。
+- 首发准备时开发机本地系统设置未向 `terminal-notifier` 3.1.0 授予通知权限，因此首发前通过通知队列与回调 URL 单测覆盖该路径，未将该次开发机运行计为系统通知实机点击测试。
 
-- 商店提交目录执行 `npm run check`：161 项测试通过，无失败或跳过；类型、ESLint、Prettier、CLI 和 Raycast 构建通过。
-- `npm run lint` 的 manifest、图标、metadata 和代码检查通过。
-- 新增终端复用、过期缓存定位、进程身份、恢复期间新请求（含半行和截断文件）、索引刷新与取消、AppleScript 参数隔离的回归覆盖。
-- 使用系统 `osascript` 验证了字符串参数往返，测试未发送真实系统通知。
-- 更新后的 Raycast 界面、真实终端聚焦与通知点击暂未重新实测；旧实测记录仅对应原版本。
-- 重新接入 hooks 后，触发新事件或启动新会话以刷新进程身份；旧的未验证定位会走恢复会话路径。
+### 商店发布（`raycast/extensions#33134`）
 
-## PR #33134 第二轮 review 修复 — 2026-11-04
-
-- 商店提交目录通过 `npm run check`：165 项测试，无失败或跳过，类型、ESLint、Prettier、CLI 与 Raycast 构建均通过；另通过 `npm run lint`、直接执行 `ray build -e dist` 和 `npm run bundle`。
-- 用文件阻挡配置目录创建，验证两个订阅入口都显示具体错误，不关闭 Raycast，也不报告订阅成功。
-- 通过宿主 API 替身验证 Raycast 的 Codex 目录读取和标题刷新使用 `executeSQL`，并覆盖查询失败时回退旧索引；这不代表已在原生 Raycast 内验证数据库权限。
-- 将 CLI 复制到仓库外，在没有 Raycast 和 `node_modules` 的目录中执行帮助与事件写入/读取。安装包内 CLI 与生成文件逐字节一致，四个命令均包含在 `.rayext` 中。
-- 本轮未新增原生界面、真实终端聚焦、通知送达或通知点击实测。
-- 干净环境 CI 发现扩展依赖未提交的 Raycast 生成类型 `Preferences`，现已改用已有的共享类型 `ExtensionPreferences`。不含 `raycast-env.d.ts` 的全新源码副本通过 `npm ci` 和 `npm run check`，CLI 产物保持一致。
+- 三张 2000 × 1250 PNG 商店截图采用虚构会话与统一的暗色主题背景。
+- 提交至 `raycast/extensions#33134` 的 `extensions/agent-inbox` 目录，通过全新 `npm ci`、`npm run check`、`npm run lint` 与 `npm run bundle` 校验（含不含 `raycast-env.d.ts` 的干净源码构建，以及复制到仓库外无 `node_modules` 环境下的独立 CLI 运行校验）。
+- 已于 2026-11-05 合并且正式上架 Raycast Store：<https://www.raycast.com/silencerichard/agent-inbox>。

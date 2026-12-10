@@ -14,7 +14,7 @@ Hook 和后台采集器优先使用已有 Node.js，没有时使用 Raycast 自�
 
 ## 在 Raycast 中安装
 
-Agent Inbox 尚未在 Store 上架。审核通过后，在 Raycast 的 **Store** 命令中搜索并安装 **Agent Inbox**，然后按下方步骤接入 Agent。商店安装无需克隆仓库或运行 npm。当前请按下方步骤从源码安装。
+从 [Raycast Store](https://www.raycast.com/silencerichard/agent-inbox) 安装 **Agent Inbox**，或在 Raycast 的 **Store** 命令中搜索并安装 **Agent Inbox**，然后按下方步骤接入 Agent。商店安装无需克隆仓库或运行 npm。仅在本地开发或验证源码改动时才需要下方的源码安装。
 
 ## 源码安装
 
@@ -36,7 +36,7 @@ npm run dev
 1. 打开 **All Sessions**，在 **Actions（⌘K）** 中选择 **Connect an Agent**。
 2. 选择 Claude Code 或 Codex，按回车执行接入；面板会显示结果。
 3. Codex 首次接入后，按提示在 Codex 内执行 `/hooks` 确认信任。已运行会话是否加载新 Hook 取决于客户端，可在新会话中验证。
-4. 在 **All Sessions** 选中会话后按 ⌘↵ 订阅；也可从目标 Agent 窗口唤出 Raycast，直接运行 **Subscribe to Current Conversation**。列表中的 Actions → Subscribe to Current Conversation（⌘⇧↵）仍可使用。
+4. 在 **All Sessions** 选中会话后按 ⌘↵ 订阅，或在扩展偏好中开启 **Auto-Subscribe New Sessions**；也可从目标 Agent 窗口唤出 Raycast，直接运行 **Subscribe to Current Conversation**。列表中的 Actions → Subscribe to Current Conversation（⌘⇧↵）仍可使用。
 5. 打开 **Subscriptions（订阅列表）** 查看它。支持监测的会话在需要回答或授权时进入「待输入」，系统通知开启时会提醒；按回车跳回原对话。
 
 首次可以订阅一个已经存在的会话验证列表展示。通知应使用新产生的问题或授权请求验证：首次恢复历史状态不会补发历史通知。
@@ -51,7 +51,7 @@ npm run dev
 brew install terminal-notifier
 ```
 
-没有它时仍可显示系统通知，但不能从通知直接跳回。点击通知后，Raycast 会先确认，再跳转；订阅列表内按回车直接跳转。macOS 通知权限和专注模式也会影响通知显示。
+没有它时仍可显示系统通知，但不能从通知直接跳回。点击通知后默认直接跳回原会话；如需跳转前先弹窗确认，可在扩展偏好中勾选 **Notification Jump**（`Ask for confirmation before jumping from a notification`）。在订阅列表内按回车同样直接跳转。macOS 通知权限和专注模式也会影响通知显示。
 
 ## 安装会修改什么
 
@@ -73,7 +73,7 @@ Agent 自身的对话文件只读。默认搜索标题、项目和 ID；全文�
 
 完整卸载按以下顺序操作：
 
-1. 在 **All Sessions → Actions → Connect an Agent**选择已接入的 Agent，在 Actions 中执行**Remove Hooks**。对每个接入的 Agent 分别操作；只移除本扩展条目，不要直接用旧备份覆盖整份客户端配置。
+1. 在 **All Sessions → Actions → Connect an Agent** 选择已接入的 Agent，在 Actions 中执行 **Remove Hooks**。对每个接入的 Agent 分别操作；只移除本扩展条目，不要直接用旧备份覆盖整份客户端配置。
 2. 停止后台采集器，并删除它的启动项：
 
    ```sh
@@ -84,7 +84,7 @@ Agent 自身的对话文件只读。默认搜索标题、项目和 ID；全文�
    若服务已停止，第一条命令可能报告找不到服务；仍需删除启动项，避免下次登录再次启动。仅移除 Hook 不会自动卸载采集器。
 
 3. 在 Raycast 的扩展设置中移除 Agent Inbox。
-4. 在 **All Sessions** 选中会话后按 ⌘↵ 订阅；也可从目标 Agent 窗口唤出 Raycast，直接运行 **Subscribe to Current Conversation**。列表中的 Actions → Subscribe to Current Conversation（⌘⇧↵）仍可使用。
+4. 按需删除 `~/.sessions/`（将清除订阅、配置与本地索引；若设置了 `AGENT_INBOX_HOME`，请检查对应目录）。这不会影响 Claude 和 Codex 原始的对话存储。
 
 ## 排查
 

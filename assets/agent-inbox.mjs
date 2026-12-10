@@ -288,6 +288,24 @@ function validWindow(value) {
 import { closeSync, openSync, readSync, statSync as statSync2 } from "node:fs";
 import { createHash } from "node:crypto";
 
+// src/core/format.ts
+function attentionLabel(attention) {
+  switch (attention) {
+    case "question":
+      return "Asked you a question";
+    case "permission":
+      return "Needs permission";
+    case "failed":
+      return "Failed";
+    case "quota":
+      return "Out of quota";
+    case "interrupted":
+      return "Interrupted";
+    default:
+      return "Waiting for input";
+  }
+}
+
 // src/core/locate.ts
 async function ttyOf(pid, execute = run) {
   const r = await execute("/bin/ps", ["-o", "tty=", "-p", String(pid)], void 0, 2e3);
@@ -360,6 +378,24 @@ function releaseTerminal(locator) {
 
 // src/core/status.ts
 var TITLE_MAX = 80;
+var FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS = /* @__PURE__ */ new Set([
+  "progress",
+  "tool",
+  "needs_input",
+  "stopped",
+  "completed",
+  "failed",
+  "quota",
+  "interrupted"
+]);
+function canAutoSubscribe(prev, ev, mode) {
+  if (!mode || mode === "off") return false;
+  if (prev.subscribed || prev.subscriptionOrigin === "manual_unsubscribed") return false;
+  if (ev.type === "snapshot" || ev.type === "ended" || ev.source === "transcript") return false;
+  if (mode === "session_start") return ev.type === "started" || FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS.has(ev.type);
+  if (mode === "first_message") return FIRST_MESSAGE_AUTO_SUBSCRIBE_EVENTS.has(ev.type);
+  return false;
+}
 function toTitle(text2) {
   if (!text2) return "";
   const line = text2.replace(/<[^>]+>/g, " ").split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0);
@@ -386,7 +422,7 @@ function asksForInput(text2) {
     tail
   );
 }
-function applyEvent(prev, ev) {
+function applyEvent(prev, ev, options) {
   if (!Number.isFinite(ev.at) || ev.at < 0) return null;
   const previous = prev?.state ?? {
     phase: prev?.status === "needs_input" ? "running" : prev?.status ?? "idle",
@@ -504,6 +540,7 @@ function applyEvent(prev, ev) {
     updatedAt: ev.at,
     transcriptPath: ""
   };
+  const autoSubscribed = canAutoSubscribe(base, ev, options?.autoSubscribe);
   const newRequest = state.pending.some(
     (r) => !previous.pending.some((p) => p.id === r.id || p.inferred && p.attention === r.attention)
   );
@@ -519,7 +556,8 @@ function applyEvent(prev, ev) {
     state,
     locator: ev.type === "ended" ? releaseTerminal(base.locator) : ev.at >= previous.at && ev.locator ? { ...base.locator, ...stripEmpty(ev.locator), ...ev.locator.tty ? { observedAt: ev.at } : {} } : base.locator,
     transcriptPath: ev.transcriptPath || base.transcriptPath,
-    handledAt: statusChanged ? null : base.handledAt,
+    ...autoSubscribed ? { subscribed: true, subscribedAt: ev.at, subscriptionOrigin: "auto" } : {},
+    handledAt: autoSubscribed || statusChanged ? null : base.handledAt,
     updatedAt: Math.max(base.updatedAt, ev.at)
   };
   return { next, notify: next.subscribed && status === "needs_input" && statusChanged, changed: true };
@@ -609,27 +647,45 @@ var TranscriptCollector = class {
   adapters;
   onError;
   lookups = /* @__PURE__ */ new Map();
-  async poll() {
+  async poll(maxChunks = 32) {
+    const recovering = [];
     const adapters = new Map(this.adapters().map((adapter) => [adapter.id, adapter]));
     for (const session of await this.engine.store.subscribed()) {
       const adapter = adapters.get(session.agent);
       const source2 = adapter?.source?.transcript;
       if (!source2) continue;
       const key2 = `${session.agent}:${session.sessionId}`;
+      let previous;
+      let bootstrapComplete = false;
       try {
         let path = session.transcriptPath;
         if (!path || !readable(path)) {
-          if (Date.now() - (this.lookups.get(key2) ?? 0) < 3e4) continue;
-          this.lookups.set(key2, Date.now());
+          if (session.transcriptPath) {
+            previous = await this.engine.store.readCursor(
+              `transcript:v2:${key2}:${session.transcriptPath}`
+            );
+            bootstrapComplete = previous !== void 0 && !previous.bootstrapping;
+          }
+          if (Date.now() - (this.lookups.get(key2) ?? 0) < 3e4) {
+            if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+            continue;
+          }
           path = await adapter?.source?.locateTranscript?.(session) ?? "";
+          this.lookups.set(key2, Date.now());
         }
-        if (!path) continue;
+        if (!path) {
+          if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+          continue;
+        }
+        bootstrapComplete = false;
         if (path !== session.transcriptPath)
           await this.engine.store.attachTranscript(session.agent, session.sessionId, path);
         const cursorKey = `transcript:v2:${key2}:${path}`;
-        let previous = await this.engine.store.readCursor(cursorKey);
-        for (let chunk = 0; chunk < 32; chunk++) {
+        previous = await this.engine.store.readCursor(cursorKey);
+        bootstrapComplete = previous !== void 0 && !previous.bootstrapping;
+        for (let chunk = 0; chunk < maxChunks; chunk++) {
           const batch = readTranscriptBatch(path, previous, true, true);
+          if (batch.cursor.bootstrapping) bootstrapComplete = false;
           let snapshot = batch.cursor.snapshot;
           for (const { entry, offset } of batch.records) {
             for (const [index, event2] of source2.parse(entry, session, batch.cursor.context).entries()) {
@@ -666,14 +722,22 @@ var TranscriptCollector = class {
             batch.cursor.bootstrapEnd = void 0;
           } else if (batch.cursor.bootstrapping) batch.cursor.snapshot = snapshot;
           await this.engine.store.writeCursor(cursorKey, batch.cursor);
+          bootstrapComplete = !batch.cursor.bootstrapping;
           const advanced = batch.cursor.offset !== previous?.offset;
           previous = batch.cursor;
           if (batch.atEnd || !advanced) break;
         }
+        if (!bootstrapComplete) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
       } catch (error) {
+        if (!bootstrapComplete) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
         this.onError(`collector ${key2}: ${String(error)}`);
       }
     }
+    return { recovering };
   }
 };
 function readable(path) {
@@ -1159,6 +1223,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   summary TEXT NOT NULL DEFAULT '',
   locator TEXT NOT NULL DEFAULT '{}',
   subscribed INTEGER NOT NULL DEFAULT 0,
+  subscribed_at INTEGER,
+  subscription_origin TEXT NOT NULL DEFAULT '',
   handled_at INTEGER,
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -1189,9 +1255,15 @@ CREATE TABLE IF NOT EXISTS session_titles (
   observed_at INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(agent,session_id)
 );
 `;
-var COLUMNS = "agent, session_id, host, title, cwd, status, attention, summary, locator, subscribed, handled_at, started_at, updated_at, transcript_path, state, revision";
+var COLUMNS = "agent, session_id, host, title, cwd, status, attention, summary, locator, subscribed, subscribed_at, subscription_origin, handled_at, started_at, updated_at, transcript_path, state, revision";
 var READ_SESSIONS = `SELECT ${COLUMNS.split(", ").map((column) => column === "title" ? "COALESCE(t.title,s.title) AS title" : `s.${column}`).join(", ")},
   t.observed_at AS title_observed_at, t.source AS title_source FROM sessions s LEFT JOIN session_titles t ON s.agent=t.agent AND s.session_id=t.session_id`;
+function normalizeSubscriptionOrigin(value) {
+  if (value === "manual" || value === "auto" || value === "manual_unsubscribed" || value === "auto_unsubscribed") {
+    return value;
+  }
+  return "";
+}
 function fromRow(r) {
   let locator = {};
   try {
@@ -1212,6 +1284,8 @@ function fromRow(r) {
     summary: r.summary ?? "",
     locator,
     subscribed: r.subscribed === 1,
+    subscribedAt: r.subscribed_at ?? null,
+    subscriptionOrigin: normalizeSubscriptionOrigin(r.subscription_origin),
     handledAt: r.handled_at ?? null,
     startedAt: r.started_at,
     updatedAt: r.updated_at,
@@ -1240,6 +1314,8 @@ function values(s3) {
     q(s3.summary),
     q(JSON.stringify(s3.locator ?? {})),
     q(s3.subscribed),
+    q(s3.subscribedAt ?? null),
+    q(s3.subscriptionOrigin ?? ""),
     q(s3.handledAt),
     q(s3.startedAt),
     q(s3.updatedAt),
@@ -1248,6 +1324,7 @@ function values(s3) {
     q(s3.revision ?? 0)
   ].join(", ");
 }
+var SUBSCRIBED_AT_MIGRATION_KEY = "migration:subscribed_at_v1";
 var Store = class {
   constructor(path = DB_PATH) {
     this.path = path;
@@ -1262,11 +1339,20 @@ var Store = class {
     return this.ready;
   }
   async initialize() {
-    await exec(this.path, "PRAGMA journal_mode=WAL;");
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await exec(this.path, "PRAGMA journal_mode=WAL;");
+        break;
+      } catch (error) {
+        if (attempt === 3 || !/database is locked/i.test(String(error))) throw error;
+      }
+    }
     await exec(this.path, SCHEMA);
     for (const [name, declaration] of [
       ["state", "TEXT NOT NULL DEFAULT '{}'"],
-      ["revision", "INTEGER NOT NULL DEFAULT 0"]
+      ["revision", "INTEGER NOT NULL DEFAULT 0"],
+      ["subscribed_at", "INTEGER"],
+      ["subscription_origin", "TEXT NOT NULL DEFAULT ''"]
     ]) {
       const columns = await exec(this.path, "PRAGMA table_info(sessions);");
       if (columns.some((column) => column.name === name)) continue;
@@ -1277,6 +1363,11 @@ var Store = class {
         if (!current.some((column) => column.name === name)) throw error;
       }
     }
+    const migrationKey = q(SUBSCRIBED_AT_MIGRATION_KEY);
+    await exec(
+      this.path,
+      `BEGIN IMMEDIATE; UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END WHERE subscribed=1 AND subscribed_at IS NULL AND NOT EXISTS (SELECT 1 FROM source_cursors WHERE key=${migrationKey}); INSERT OR IGNORE INTO source_cursors (key, value) VALUES (${migrationKey}, ${q(JSON.stringify("done"))}); COMMIT;`
+    );
     await exec(
       this.path,
       "UPDATE sessions SET status='ready', revision=revision+1 WHERE agent IN ('claude','codex') AND status='done' AND state='{}';"
@@ -1312,7 +1403,9 @@ var Store = class {
       const prev = await this.get(ev.agent, ev.sessionId);
       const receipt = `agent=${q(ev.agent)} AND session_id=${q(ev.sessionId)} AND event_key=${q(ev.eventId)}`;
       if (ev.eventId && (await this.run(`SELECT 1 FROM event_receipts WHERE ${receipt};`)).length) return null;
-      const t = applyEvent(prev, ev);
+      const t = applyEvent(prev, ev, {
+        autoSubscribe: options.silent ? "off" : options.autoSubscribe
+      });
       if (!t) return null;
       t.next.revision = (prev?.revision ?? -1) + 1;
       const allowed = ev.eventId ? ` AND NOT EXISTS (SELECT 1 FROM event_receipts WHERE ${receipt})` : "";
@@ -1384,13 +1477,13 @@ var Store = class {
       delivered ? `DELETE FROM notification_outbox WHERE ${where};` : `UPDATE notification_outbox SET attempts=attempts+1,lease_until=0,next_attempt_at=${q(now + Math.min(36e5, 1e3 * 2 ** Math.min(job.attempts, 12)))} WHERE ${where};`
     );
   }
-  async setSubscribed(agent, sessionId, subscribed) {
+  async setSubscribed(agent, sessionId, subscribed, at = Date.now()) {
     await this.run(
-      `UPDATE sessions SET revision=revision+1, subscribed=${q(subscribed)}${subscribed ? ", handled_at=NULL" : ""} WHERE agent=${q(agent)} AND session_id=${q(sessionId)};`
+      subscribed ? `UPDATE sessions SET revision=revision+1, subscribed=1, handled_at=NULL, subscribed_at=${q(at)}, subscription_origin='manual' WHERE agent=${q(agent)} AND session_id=${q(sessionId)};` : `UPDATE sessions SET revision=revision+1, subscribed=0, subscription_origin='manual_unsubscribed' WHERE agent=${q(agent)} AND session_id=${q(sessionId)};`
     );
   }
   /** Subscribe to a session that may only exist as a transcript on disk (history). */
-  async subscribeEntry(s3, options = {}) {
+  async subscribeEntry(s3, options = {}, at = Date.now()) {
     const identity = options.focused && s3.host === "app" ? `, host='app', title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE sessions.title END, locator=json_patch(CASE WHEN json_valid(sessions.locator) THEN sessions.locator ELSE '{}' END, ${q(
       JSON.stringify({
         ...s3.locator.hostId ? { hostId: s3.locator.hostId } : {},
@@ -1398,7 +1491,13 @@ var Store = class {
       })
     )})` : "";
     await this.run(
-      `INSERT INTO sessions (${COLUMNS}) VALUES (${values({ ...s3, subscribed: true, handledAt: null })}) ON CONFLICT(agent, session_id) DO UPDATE SET revision=sessions.revision+1, subscribed=1, handled_at=NULL${identity};`
+      `INSERT INTO sessions (${COLUMNS}) VALUES (${values({
+        ...s3,
+        subscribed: true,
+        subscribedAt: at,
+        subscriptionOrigin: "manual",
+        handledAt: null
+      })}) ON CONFLICT(agent, session_id) DO UPDATE SET revision=sessions.revision+1, subscribed=1, subscribed_at=${q(at)}, subscription_origin='manual', handled_at=NULL${identity};`
     );
     if (options.focused && s3.title)
       await this.syncTitles([
@@ -1406,10 +1505,40 @@ var Store = class {
           agent: s3.agent,
           sessionId: s3.sessionId,
           title: s3.title,
-          observedAt: s3.titleObservedAt ?? Date.now(),
+          observedAt: s3.titleObservedAt ?? at,
           source: "focused-window"
         }
       ]);
+  }
+  /** Prune stale non-waiting subscriptions and auto-archive older completed sessions. */
+  async pruneInactiveSubscriptions(config, now = Date.now(), options) {
+    const days = config.autoUnsubscribeDays;
+    if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(now)) {
+      return { unsubscribed: 0, archivedDone: 0 };
+    }
+    const excluded = (options?.exclude ?? []).filter((item) => item.agent && item.sessionId);
+    let excludeSetupSql = "";
+    let excludeFilterSql = "";
+    if (excluded.length > 0) {
+      const inserts = [];
+      for (let index = 0; index < excluded.length; index += 200) {
+        const valuesSql = excluded.slice(index, index + 200).map((item) => `(${q(item.agent)}, ${q(item.sessionId)})`).join(", ");
+        inserts.push(`INSERT OR IGNORE INTO prune_excluded (agent, session_id) VALUES ${valuesSql}; `);
+      }
+      excludeSetupSql = `CREATE TEMP TABLE prune_excluded (agent TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (agent, session_id)); ` + inserts.join("");
+      excludeFilterSql = `AND NOT EXISTS (SELECT 1 FROM prune_excluded e WHERE e.agent = sessions.agent AND e.session_id = sessions.session_id) `;
+    }
+    const unsubscribeCutoff = Math.floor(now - days * 864e5);
+    const rawDoneHours = config.autoArchiveDoneHours ?? 24;
+    const doneHours = Number.isFinite(rawDoneHours) ? rawDoneHours : 24;
+    const archiveSql = doneHours > 0 ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` + excludeFilterSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 36e5))}; SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;` : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
+    const rows = await this.run(
+      `BEGIN IMMEDIATE; ` + excludeSetupSql + `UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` + excludeFilterSql + `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` + archiveSql + ` COMMIT;`
+    );
+    return {
+      unsubscribed: rows[0]?.unsubscribed ?? 0,
+      archivedDone: rows[0]?.archivedDone ?? 0
+    };
   }
   async markHandled(agent, sessionId, at = Date.now()) {
     await this.run(
@@ -2222,34 +2351,54 @@ import { existsSync as existsSync7, mkdirSync as mkdirSync3, readFileSync as rea
 var DEFAULT_DEEPLINK_BASE = "raycast://extensions/silencerichard/agent-inbox";
 var DEFAULT_CONFIG = {
   notifications: true,
+  confirmNotificationJump: false,
   contentSearchEnabled: false,
   deeplinkBase: DEFAULT_DEEPLINK_BASE,
-  resumeTerminal: "terminal"
+  resumeTerminal: "terminal",
+  autoSubscribe: "off",
+  autoUnsubscribeDays: 3,
+  autoArchiveDoneHours: 24
 };
+function normalizeAutoSubscribe(value) {
+  if (value === true) return "first_message";
+  if (value === false) return "off";
+  if (value === "off" || value === "first_message" || value === "session_start") return value;
+  return "off";
+}
+function normalizeNonNegativeNumber(value, fallback) {
+  if (value === void 0 || value === null || typeof value === "boolean") return fallback;
+  if (typeof value === "string" && value.trim() === "") return fallback;
+  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value.trim()) : Number.NaN;
+  if (!Number.isFinite(parsed)) return fallback;
+  return parsed <= 0 ? 0 : parsed;
+}
+function normalizeTerminal(value) {
+  return value === "iterm" || value === "ghostty" ? value : "terminal";
+}
+function normalizeConfig(raw) {
+  return {
+    ...DEFAULT_CONFIG,
+    ...raw,
+    notifications: typeof raw.notifications === "boolean" ? raw.notifications : DEFAULT_CONFIG.notifications,
+    confirmNotificationJump: Boolean(raw.confirmNotificationJump),
+    contentSearchEnabled: typeof raw.contentSearchEnabled === "boolean" ? raw.contentSearchEnabled : DEFAULT_CONFIG.contentSearchEnabled,
+    deeplinkBase: typeof raw.deeplinkBase === "string" && raw.deeplinkBase ? raw.deeplinkBase : DEFAULT_CONFIG.deeplinkBase,
+    resumeTerminal: normalizeTerminal(raw.resumeTerminal),
+    autoSubscribe: normalizeAutoSubscribe(raw.autoSubscribe),
+    autoUnsubscribeDays: normalizeNonNegativeNumber(raw.autoUnsubscribeDays, DEFAULT_CONFIG.autoUnsubscribeDays),
+    autoArchiveDoneHours: normalizeNonNegativeNumber(
+      raw.autoArchiveDoneHours,
+      DEFAULT_CONFIG.autoArchiveDoneHours ?? 24
+    )
+  };
+}
 function readConfig(path = CONFIG_PATH) {
   try {
     const raw = JSON.parse(readFileSync7(path, "utf8"));
-    return { ...DEFAULT_CONFIG, ...raw };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
+    return normalizeConfig(raw);
   } catch {
     return { ...DEFAULT_CONFIG };
-  }
-}
-
-// src/core/format.ts
-function attentionLabel(attention) {
-  switch (attention) {
-    case "question":
-      return "Asked you a question";
-    case "permission":
-      return "Needs permission";
-    case "failed":
-      return "Failed";
-    case "quota":
-      return "Out of quota";
-    case "interrupted":
-      return "Interrupted";
-    default:
-      return "Waiting for input";
   }
 }
 
@@ -2407,7 +2556,12 @@ var EventEngine = class {
   store;
   config;
   ingest(event2, options = {}) {
-    return this.store.record(event2, { channels: enabledChannels(this.config()), ...options });
+    const current = this.config();
+    return this.store.record(event2, {
+      channels: enabledChannels(current),
+      ...options,
+      autoSubscribe: options.silent ? "off" : current.autoSubscribe
+    });
   }
 };
 
@@ -2670,9 +2824,11 @@ async function watch(once = false) {
   try {
     do {
       try {
-        await collector.poll();
+        const polled = await collector.poll();
+        const config = readConfig();
+        await store.pruneInactiveSubscriptions(config, Date.now(), { exclude: polled.recovering });
         await titles.refresh(await store.subscribed());
-        await deliverNotifications(store, readConfig());
+        await deliverNotifications(store, config);
       } catch (error) {
         log(`collector: ${String(error)}`);
       }

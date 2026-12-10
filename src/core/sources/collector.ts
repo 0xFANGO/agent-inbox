@@ -105,29 +105,47 @@ export class TranscriptCollector {
     private readonly onError: (message: string) => void = () => {},
   ) {}
 
-  async poll(): Promise<void> {
+  async poll(maxChunks = 32): Promise<{ recovering: { agent: string; sessionId: string }[] }> {
+    const recovering: { agent: string; sessionId: string }[] = [];
     const adapters = new Map(this.adapters().map((adapter) => [adapter.id, adapter]));
     for (const session of await this.engine.store.subscribed()) {
       const adapter = adapters.get(session.agent);
       const source = adapter?.source?.transcript;
       if (!source) continue;
       const key = `${session.agent}:${session.sessionId}`;
+      let previous: TranscriptCursor | undefined;
+      let bootstrapComplete = false;
       try {
         let path = session.transcriptPath;
         if (!path || !readable(path)) {
-          if (Date.now() - (this.lookups.get(key) ?? 0) < 30000) continue;
-          this.lookups.set(key, Date.now());
+          if (session.transcriptPath) {
+            previous = await this.engine.store.readCursor<TranscriptCursor>(
+              `transcript:v2:${key}:${session.transcriptPath}`,
+            );
+            bootstrapComplete = previous !== undefined && !previous.bootstrapping;
+          }
+          if (Date.now() - (this.lookups.get(key) ?? 0) < 30000) {
+            if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+            continue;
+          }
           path = (await adapter?.source?.locateTranscript?.(session)) ?? "";
+          this.lookups.set(key, Date.now());
         }
-        if (!path) continue;
+        if (!path) {
+          if (previous?.bootstrapping) recovering.push({ agent: session.agent, sessionId: session.sessionId });
+          continue;
+        }
+        bootstrapComplete = false;
         if (path !== session.transcriptPath)
           await this.engine.store.attachTranscript(session.agent, session.sessionId, path);
         const cursorKey = `transcript:v2:${key}:${path}`;
-        let previous = await this.engine.store.readCursor<TranscriptCursor>(cursorKey);
+        previous = await this.engine.store.readCursor<TranscriptCursor>(cursorKey);
+        bootstrapComplete = previous !== undefined && !previous.bootstrapping;
         // Bootstrap subscribed history in bounded chunks so an old, still unanswered async
         // question is not lost behind a large recent tool result. No historical notification burst.
-        for (let chunk = 0; chunk < 32; chunk++) {
+        for (let chunk = 0; chunk < maxChunks; chunk++) {
           const batch = readTranscriptBatch(path, previous, true, true);
+          if (batch.cursor.bootstrapping) bootstrapComplete = false;
           let snapshot = batch.cursor.snapshot;
           for (const { entry, offset } of batch.records) {
             for (const [index, event] of source.parse(entry, session, batch.cursor.context).entries()) {
@@ -166,14 +184,22 @@ export class TranscriptCollector {
             batch.cursor.bootstrapEnd = undefined;
           } else if (batch.cursor.bootstrapping) batch.cursor.snapshot = snapshot;
           await this.engine.store.writeCursor(cursorKey, batch.cursor);
+          bootstrapComplete = !batch.cursor.bootstrapping;
           const advanced = batch.cursor.offset !== previous?.offset;
           previous = batch.cursor;
           if (batch.atEnd || !advanced) break;
         }
+        if (!bootstrapComplete) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
       } catch (error) {
+        if (!bootstrapComplete) {
+          recovering.push({ agent: session.agent, sessionId: session.sessionId });
+        }
         this.onError(`collector ${key}: ${String(error)}`);
       }
     }
+    return { recovering };
   }
 }
 

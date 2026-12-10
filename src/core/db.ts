@@ -2,7 +2,19 @@ import { exec, q } from "./sqlite";
 import { TERMINAL_LOCATOR_KEYS } from "./locate";
 import { DB_PATH } from "./paths";
 import { applyEvent, Transition } from "./status";
-import { AgentEvent, Attention, Host, Locator, Session, SessionState, SessionTitle, Status } from "./types";
+import {
+  AgentEvent,
+  Attention,
+  AutoSubscribeMode,
+  Config,
+  Host,
+  Locator,
+  Session,
+  SessionState,
+  SessionTitle,
+  Status,
+  SubscriptionOrigin,
+} from "./types";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -16,6 +28,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   summary TEXT NOT NULL DEFAULT '',
   locator TEXT NOT NULL DEFAULT '{}',
   subscribed INTEGER NOT NULL DEFAULT 0,
+  subscribed_at INTEGER,
+  subscription_origin TEXT NOT NULL DEFAULT '',
   handled_at INTEGER,
   started_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -58,6 +72,8 @@ interface Row {
   summary: string;
   locator: string;
   subscribed: number;
+  subscribed_at: number | null;
+  subscription_origin: string;
   handled_at: number | null;
   started_at: number;
   updated_at: number;
@@ -69,12 +85,19 @@ interface Row {
 }
 
 const COLUMNS =
-  "agent, session_id, host, title, cwd, status, attention, summary, locator, subscribed, handled_at, started_at, updated_at, transcript_path, state, revision";
+  "agent, session_id, host, title, cwd, status, attention, summary, locator, subscribed, subscribed_at, subscription_origin, handled_at, started_at, updated_at, transcript_path, state, revision";
 
 const READ_SESSIONS = `SELECT ${COLUMNS.split(", ")
   .map((column) => (column === "title" ? "COALESCE(t.title,s.title) AS title" : `s.${column}`))
   .join(", ")},
   t.observed_at AS title_observed_at, t.source AS title_source FROM sessions s LEFT JOIN session_titles t ON s.agent=t.agent AND s.session_id=t.session_id`;
+
+function normalizeSubscriptionOrigin(value: string | null | undefined): SubscriptionOrigin {
+  if (value === "manual" || value === "auto" || value === "manual_unsubscribed" || value === "auto_unsubscribed") {
+    return value;
+  }
+  return "";
+}
 
 function fromRow(r: Row): Session {
   let locator: Locator = {};
@@ -96,6 +119,8 @@ function fromRow(r: Row): Session {
     summary: r.summary ?? "",
     locator,
     subscribed: r.subscribed === 1,
+    subscribedAt: r.subscribed_at ?? null,
+    subscriptionOrigin: normalizeSubscriptionOrigin(r.subscription_origin),
     handledAt: r.handled_at ?? null,
     startedAt: r.started_at,
     updatedAt: r.updated_at,
@@ -135,6 +160,8 @@ function values(s: Session): string {
     q(s.summary),
     q(JSON.stringify(s.locator ?? {})),
     q(s.subscribed),
+    q(s.subscribedAt ?? null),
+    q(s.subscriptionOrigin ?? ""),
     q(s.handledAt),
     q(s.startedAt),
     q(s.updatedAt),
@@ -143,6 +170,8 @@ function values(s: Session): string {
     q(s.revision ?? 0),
   ].join(", ");
 }
+
+const SUBSCRIBED_AT_MIGRATION_KEY = "migration:subscribed_at_v1";
 
 export class Store {
   private ready: Promise<void> | null = null;
@@ -157,11 +186,20 @@ export class Store {
   }
 
   private async initialize(): Promise<void> {
-    await exec(this.path, "PRAGMA journal_mode=WAL;");
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await exec(this.path, "PRAGMA journal_mode=WAL;");
+        break;
+      } catch (error) {
+        if (attempt === 3 || !/database is locked/i.test(String(error))) throw error;
+      }
+    }
     await exec(this.path, SCHEMA);
     for (const [name, declaration] of [
       ["state", "TEXT NOT NULL DEFAULT '{}'"],
       ["revision", "INTEGER NOT NULL DEFAULT 0"],
+      ["subscribed_at", "INTEGER"],
+      ["subscription_origin", "TEXT NOT NULL DEFAULT ''"],
     ]) {
       const columns = await exec<{ name: string }>(this.path, "PRAGMA table_info(sessions);");
       if (columns.some((column) => column.name === name)) continue;
@@ -172,6 +210,15 @@ export class Store {
         if (!current.some((column) => column.name === name)) throw error;
       }
     }
+    const migrationKey = q(SUBSCRIBED_AT_MIGRATION_KEY);
+    await exec(
+      this.path,
+      `BEGIN IMMEDIATE; ` +
+        `UPDATE sessions SET subscribed_at=${q(Date.now())}, subscription_origin=CASE WHEN subscription_origin='' THEN 'manual' ELSE subscription_origin END ` +
+        `WHERE subscribed=1 AND subscribed_at IS NULL AND NOT EXISTS (SELECT 1 FROM source_cursors WHERE key=${migrationKey}); ` +
+        `INSERT OR IGNORE INTO source_cursors (key, value) VALUES (${migrationKey}, ${q(JSON.stringify("done"))}); ` +
+        `COMMIT;`,
+    );
     // Previous releases inferred completion from Stop. Preserve subscriptions/handled state.
     await exec(
       this.path,
@@ -209,12 +256,17 @@ export class Store {
   }
 
   /** Apply an adapter event through the state machine and persist it. */
-  async record(ev: AgentEvent, options: { channels?: string[]; silent?: boolean } = {}): Promise<Transition | null> {
+  async record(
+    ev: AgentEvent,
+    options: { channels?: string[]; silent?: boolean; autoSubscribe?: AutoSubscribeMode } = {},
+  ): Promise<Transition | null> {
     for (let attempt = 0; attempt < 16; attempt++) {
       const prev = await this.get(ev.agent, ev.sessionId);
       const receipt = `agent=${q(ev.agent)} AND session_id=${q(ev.sessionId)} AND event_key=${q(ev.eventId)}`;
       if (ev.eventId && (await this.run(`SELECT 1 FROM event_receipts WHERE ${receipt};`)).length) return null;
-      const t = applyEvent(prev, ev);
+      const t = applyEvent(prev, ev, {
+        autoSubscribe: options.silent ? "off" : options.autoSubscribe,
+      });
       if (!t) return null;
       t.next.revision = (prev?.revision ?? -1) + 1;
       const allowed = ev.eventId ? ` AND NOT EXISTS (SELECT 1 FROM event_receipts WHERE ${receipt})` : "";
@@ -321,14 +373,16 @@ export class Store {
     );
   }
 
-  async setSubscribed(agent: string, sessionId: string, subscribed: boolean): Promise<void> {
+  async setSubscribed(agent: string, sessionId: string, subscribed: boolean, at = Date.now()): Promise<void> {
     await this.run(
-      `UPDATE sessions SET revision=revision+1, subscribed=${q(subscribed)}${subscribed ? ", handled_at=NULL" : ""} WHERE agent=${q(agent)} AND session_id=${q(sessionId)};`,
+      subscribed
+        ? `UPDATE sessions SET revision=revision+1, subscribed=1, handled_at=NULL, subscribed_at=${q(at)}, subscription_origin='manual' WHERE agent=${q(agent)} AND session_id=${q(sessionId)};`
+        : `UPDATE sessions SET revision=revision+1, subscribed=0, subscription_origin='manual_unsubscribed' WHERE agent=${q(agent)} AND session_id=${q(sessionId)};`,
     );
   }
 
   /** Subscribe to a session that may only exist as a transcript on disk (history). */
-  async subscribeEntry(s: Session, options: { focused?: boolean } = {}): Promise<void> {
+  async subscribeEntry(s: Session, options: { focused?: boolean } = {}, at = Date.now()): Promise<void> {
     // A hook may create the row concurrently. Never replace its state with an old history snapshot.
     // A positively identified desktop window can correct old CLI ownership without touching
     // status, timestamps or terminal locators recorded by a newer hook.
@@ -343,8 +397,14 @@ export class Store {
           )})`
         : "";
     await this.run(
-      `INSERT INTO sessions (${COLUMNS}) VALUES (${values({ ...s, subscribed: true, handledAt: null })}) ` +
-        `ON CONFLICT(agent, session_id) DO UPDATE SET revision=sessions.revision+1, subscribed=1, handled_at=NULL${identity};`,
+      `INSERT INTO sessions (${COLUMNS}) VALUES (${values({
+        ...s,
+        subscribed: true,
+        subscribedAt: at,
+        subscriptionOrigin: "manual",
+        handledAt: null,
+      })}) ` +
+        `ON CONFLICT(agent, session_id) DO UPDATE SET revision=sessions.revision+1, subscribed=1, subscribed_at=${q(at)}, subscription_origin='manual', handled_at=NULL${identity};`,
     );
     if (options.focused && s.title)
       await this.syncTitles([
@@ -352,10 +412,65 @@ export class Store {
           agent: s.agent,
           sessionId: s.sessionId,
           title: s.title,
-          observedAt: s.titleObservedAt ?? Date.now(),
+          observedAt: s.titleObservedAt ?? at,
           source: "focused-window",
         },
       ]);
+  }
+
+  /** Prune stale non-waiting subscriptions and auto-archive older completed sessions. */
+  async pruneInactiveSubscriptions(
+    config: Pick<Config, "autoUnsubscribeDays" | "autoArchiveDoneHours">,
+    now = Date.now(),
+    options?: { exclude?: ReadonlyArray<{ agent: string; sessionId: string }> },
+  ): Promise<{ unsubscribed: number; archivedDone: number }> {
+    const days = config.autoUnsubscribeDays;
+    if (!Number.isFinite(days) || days <= 0 || !Number.isFinite(now)) {
+      return { unsubscribed: 0, archivedDone: 0 };
+    }
+    const excluded = (options?.exclude ?? []).filter((item) => item.agent && item.sessionId);
+    let excludeSetupSql = "";
+    let excludeFilterSql = "";
+    if (excluded.length > 0) {
+      const inserts: string[] = [];
+      for (let index = 0; index < excluded.length; index += 200) {
+        const valuesSql = excluded
+          .slice(index, index + 200)
+          .map((item) => `(${q(item.agent)}, ${q(item.sessionId)})`)
+          .join(", ");
+        inserts.push(`INSERT OR IGNORE INTO prune_excluded (agent, session_id) VALUES ${valuesSql}; `);
+      }
+      excludeSetupSql =
+        `CREATE TEMP TABLE prune_excluded (agent TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (agent, session_id)); ` +
+        inserts.join("");
+      excludeFilterSql = `AND NOT EXISTS (SELECT 1 FROM prune_excluded e WHERE e.agent = sessions.agent AND e.session_id = sessions.session_id) `;
+    }
+    const unsubscribeCutoff = Math.floor(now - days * 86_400_000);
+    const rawDoneHours = config.autoArchiveDoneHours ?? 24;
+    const doneHours = Number.isFinite(rawDoneHours) ? rawDoneHours : 24;
+    const archiveSql =
+      doneHours > 0
+        ? `UPDATE sessions SET handled_at=${q(now)}, revision=revision+1 ` +
+          `WHERE subscribed=1 AND status='done' AND handled_at IS NULL AND updated_at>0 ` +
+          excludeFilterSql +
+          `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(Math.floor(now - Math.min(doneHours, days * 24) * 3_600_000))}; ` +
+          `SELECT (SELECT unsubscribed FROM pruned_counts) AS unsubscribed, changes() AS archivedDone;`
+        : `SELECT unsubscribed, 0 AS archivedDone FROM pruned_counts;`;
+    const rows = await this.run<{ unsubscribed: number; archivedDone: number }>(
+      `BEGIN IMMEDIATE; ` +
+        excludeSetupSql +
+        `UPDATE sessions SET subscribed=0, subscription_origin='auto_unsubscribed', revision=revision+1 ` +
+        `WHERE subscribed=1 AND status<>'needs_input' AND updated_at>0 ` +
+        excludeFilterSql +
+        `AND MAX(updated_at, COALESCE(subscribed_at, 0)) <= ${q(unsubscribeCutoff)}; ` +
+        `CREATE TEMP TABLE pruned_counts AS SELECT changes() AS unsubscribed; ` +
+        archiveSql +
+        ` COMMIT;`,
+    );
+    return {
+      unsubscribed: rows[0]?.unsubscribed ?? 0,
+      archivedDone: rows[0]?.archivedDone ?? 0,
+    };
   }
 
   async markHandled(agent: string, sessionId: string, at = Date.now()): Promise<void> {

@@ -6,18 +6,30 @@
 
 ## 命令
 
-| 命令                                  | 作用                             | 快捷键                                                      |
-| ------------------------------------- | -------------------------------- | ----------------------------------------------------------- |
-| **Subscribe to Current Conversation** | 直接订阅当前窗口对话             | 在 Raycast Preferences → Extensions 中单独设置全局快捷键    |
-| **All Sessions（全部会话）**          | 浏览会话、筛选状态与订阅当前窗口 | ↵ 跳转 · ⌘↵ 订阅／取消订阅 · ⌘I 详情 · ⌘R 刷新              |
-| **Subscriptions（订阅列表）**         | 仅显示已订阅且未处理的会话       | ↵ 跳转 · ⌘↵ 取消订阅 · ⌘D 已处理 · ⌘I 详情 · ⌘⇧D 归档已完成 |
-| **Session Menu Bar**                  | 展示订阅会话与待输入计数         | 在 Raycast 原生命令偏好中启用或停用                         |
+| 命令                                  | 作用                                   | 快捷键                                                      |
+| ------------------------------------- | -------------------------------------- | ----------------------------------------------------------- |
+| **Subscribe to Current Conversation** | 直接订阅当前窗口对话                   | 在 Raycast Preferences → Extensions 中单独设置全局快捷键    |
+| **All Sessions（全部会话）**          | 按项目／Agent 分组浏览、筛选状态与订阅 | ↵ 跳转 · ⌘↵ 订阅／取消订阅 · ⌘G 切换分组 · ⌘I 详情 · ⌘R     |
+| **Subscriptions（订阅列表）**         | 仅显示已订阅且未处理的会话             | ↵ 跳转 · ⌘↵ 取消订阅 · ⌘D 已处理 · ⌘I 详情 · ⌘⇧D 归档已完成 |
+| **Session Menu Bar**                  | 展示订阅会话与待输入计数               | 在 Raycast 原生命令偏好中启用或停用                         |
 
 插件界面与通知标签统一使用英文。下文的中文名称用于解释对应功能。
 
 「全部会话」中的「已订阅」与状态筛选可重叠。「订阅列表」按待输入、已订阅、已完成三个互斥分区展示；运行中、本轮结束和状态尚未确认的订阅会话归入「已订阅」，运行状态仍用蓝灯表示。「已完成」只包含明确完成的会话，不再有「其他会话」分区。
 
 两个会话列表统一使用 **↵ 跳转、⌘↵ 订阅／取消订阅**。底栏显示 Jump to Session；打开 Actions（⌘K）可看到两个快捷键。订阅后列表保持打开。**Subscribe to Current Conversation（订阅当前对话）** 是独立命令，可直接搜索或配置全局快捷键；All Sessions 的 Actions 和 **⌘⇧↵** 入口继续保留。接入 Agent 和打开偏好设置的入口仍在 Actions 中。
+
+### All Sessions 分组浏览
+
+当搜索框为空时，**All Sessions** 按所选分组方式分节展示，并自动记住上次的选择：
+
+- **Project（按项目，默认）**：按去除末尾斜杠后的规范化项目路径（`cwd`）分组。若两个不同路径的目录同名，分区标题会自动用 `~` 缩写路径区分（例如 `~/work/web` 与 `~/labs/web`）。缺少工作目录的会话归入 **No Project**（当最大活动时间为 0 时排在末尾）。按项目分组时，每行副标题会省略重复的项目名，仅保留运行位置（`CLI` / `App`），同时项目名与完整路径仍可被检索。
+- **Agent（按智能体）**：按 `Claude`、`Codex` 或自定义 Adapter 分组，按组内最新活动时间降序排列。
+- **None (Recent)（平铺最近活动）**：合并为单个分区，标题跟随当前筛选条件（`All Sessions`、`Subscribed`、`Waiting for You` 或 `Completed`），按最近活动降序排列。
+
+各分组按组内最大 `updatedAt` 降序排列，组内会话同样按 `updatedAt` 降序排列。分区副标题显示会话数量；若组内存在已订阅、未处理的待输入会话，还会同时标注待处理数量（如 `4 · 1 waiting`）。可在 **Actions → Group by** 子菜单切换分组，或按 **⌘G**（`Cycle Grouping`）快速循环切换。
+
+当搜索框有输入内容时，列表自动切换为单个 **Search Results** 分区，跨项目与跨 Agent 按最近更新时间排序。
 
 列表优先显示标题、项目、运行位置和活动时间，按 **⌘I** 查看最新消息及完整状态；全文搜索结果保留命中片段。订阅分区标题显示会话数量，打开详情侧栏时精简行内重复标签，为标题留出空间。
 
@@ -37,15 +49,18 @@
 
 - **Default Terminal（默认终端）**：Terminal / iTerm2 / Ghostty；优先定位原窗口，失败后才在所选终端执行 `claude --resume <id>` 或 `codex resume <id>`。
 - **System Notifications（系统通知）**：默认开启。仅提醒已订阅且尚未处理的请求；已处理、退订、已回答或关闭通知时取消尚未投递的提醒。修改后重新打开扩展命令，同步后台采集器配置。
+- **Notification Jump（通知跳转确认）**：默认不勾选，点击系统通知时直接跳回原会话；勾选 `Ask for confirmation before jumping from a notification` 后会在跳转前先显示确认弹窗。
+- **Auto-Subscribe New Sessions（自动订阅新会话）**：默认 `Off (Manual)`，可选 `After First Message`（发送首条消息后）或 `On Session Start`（会话启动时）。修改后重新打开扩展命令以同步 Hook 与后台采集器配置。
+- **Auto-Unsubscribe After Inactivity（不活跃自动退订）**：默认 `3 Days`（可选 `Never`、`1 Day`、`3 Days`、`7 Days`、`14 Days`、`30 Days`）。自动退订超过阈值无新事件的非待输入会话，并在已完成满 1 天后自动归档。
 - **Full-Text Search（全文搜索）**：默认关闭。主动开启后才建立本地正文索引；关闭不会删除已有索引。
 
 菜单栏通过 Raycast 原生的 **Session Menu Bar** 命令启用开关控制，刷新周期为一分钟，插件内不再提供第二个显示开关。
 
 **Connect an Agent（接入 Agent）** 保留在会话列表的操作菜单中。选择 Claude Code / Codex 后执行接入，显示进度与成功／失败；原配置备份为 `*.agent-inbox.bak`。Codex 首次仍需在应用内执行 `/hooks` 确认。
 
-### 从旧开发版升级
+### 从旧版本升级
 
-更新后请检查一次原生偏好：通知默认开启，全文搜索默认关闭。旧 `config.json` 的 language 和 menuBarEnabled 字段不再使用。升级后通过 **Connect an Agent → Reconnect** 重新接入，让后台采集器加载新版 CLI。如果 Raycast 中仍有旧作者名注册的开发副本，请停用旧副本，避免两个版本同时管理共享配置。
+原生偏好统一管理终端恢复、系统通知、通知点击跳转确认、自动订阅生命周期和全文搜索。修改偏好或更新扩展后，打开任意 Agent Inbox 命令即可刷新磁盘上的 `~/.sessions/config.json` 与已安装的辅助 CLI；但由于已在后台运行的采集器进程在重启前仍会继续执行内存中的旧版本代码，升级正在运行的采集器后请执行一次 **Actions → Connect an Agent**（重新连接）以重启后台 LaunchAgent，立即启用不活跃自动清理。已有数据库会自动迁移并新增订阅时间与来源字段（为既有订阅写入一次性迁移宽限时间），同时保留原始活动时间、订阅状态和已处理标记。
 
 ## 状态与订阅
 
@@ -56,6 +71,8 @@
 - 结构化问题/授权按请求 ID 保存；停止、其他工具活动或新回合不会清除它。只有对应回复、请求取消/结束的解析事件才解除。Codex 桌面异步提问的 `accepted: true` 只代表已发出问题；多问题逐项等待真正回复。
 - 自然语言请求（例如“请确认后继续”“请选择”）只是备用提示，不用来证明任务完成；新用户输入会清除这类提示。
 - **订阅**：进入订阅列表，待处理时提醒。**取消订阅**：停止采集和提醒，仍可在全部会话中找到。
+- **自动订阅规则**：当 **Auto-Subscribe New Sessions** 设为 `On Session Start` 时，本地 Hook 事件（`started`、用户提问、工具执行、待输入、停止、完成或异常中断）会自动订阅新会话；设为 `After First Message` 时，仅启动但尚未发消息的 `started` 事件保持未订阅，等到首条用户提问或回合活动到达时才自动订阅（若首个捕获事件已是 `needs_input`，会立即入队通知）。本地 transcript 恢复快照、`ended` 退出事件和静默恢复永不触发自动订阅。用户手动退订的会话会记录 `manual_unsubscribed`，后续同一会话再有提问或事件也绝不会自动重新订阅。
+- **自动退订与已完成自动归档**：当 **Auto-Unsubscribe After Inactivity** 大于 `0` 时（选 `Never` 则同时关闭自动退订与自动归档），后台采集器每轮 `watch` 会检查已订阅会话：按 `updatedAt` 与 `subscribedAt` 的较大值计算，超过不活跃阈值的会话会自动退订（标记为 `auto_unsubscribed`）。处于**待输入**（`needs_input`）的会话、尚未完成首次本地 transcript 恢复的会话，以及无本地活动时间戳（`updatedAt = 0`）的纯云端会话永不自动退订。明确**已完成**（`done`）的会话在满 1 天后（`config.json` 中默认 `autoArchiveDoneHours: 24`）会先自动归档（设置 `handledAt` 以移出订阅列表，同时保留订阅），超过完整不活跃天数后再自动退订；当已完成会话同时达到两个期限时（例如不活跃阈值设为 `1 Day` 且满 24 小时），不活跃自动退订优先，直接取消订阅而非仅归档。手动订阅较早的历史会话会记录当前 `subscribedAt` 以免刚订阅即被清理，同时保持原始 `updatedAt` 不变。
 - **已处理（⌘D）**：暂时离开订阅列表；状态变化或新的待处理请求会恢复显示。重新订阅也会恢复。
 - 订阅列表约 2 秒刷新，全部会话约 5 秒刷新；Raycast 菜单栏遵循宿主的 1 分钟刷新周期。
 
@@ -102,6 +119,6 @@ CLI 的「订阅当前窗口对话」需要先接入 Hook，并由 Hook 采集�
 
 Claude 桌面端的 `local_*` ID 和 CLI transcript UUID 不同，不能直接把 CLI UUID 放进桌面端的 continue 链接。本机已验证映射后能跳回对应的 Claude Code 对话。仅激活应用或复制 ID 是兜底行为，不代表已精确到达目标会话。
 
-点通知会打开 `raycast://…/inbox?context=…`，Raycast 先弹窗确认（↵ 跳回，esc 取消）。在订阅列表里按 ↵ 直接跳，不弹确认。点通知跳回需要先装 `terminal-notifier`（`brew install terminal-notifier`），没装的话通知只能看、不能点。
+点击系统通知会打开 `raycast://…/inbox?context=…`，结合本地 Claude 桌面元数据补全会话信息后，默认直接跳回原会话；若在偏好中勾选了 **Notification Jump**，则先弹窗确认（↵ 跳回，Esc 取消）。若目标会话已不在本地数据库中，会提示 `Session not found`。在订阅列表里按 ↵ 同样直接跳回。点击通知跳回需要先安装 `terminal-notifier`（`brew install terminal-notifier`），未安装时通知仅用于查看，可从订阅列表跳回。
 
 终端定位会校验 Agent 进程身份。重新连接 hooks 后，请触发新事件或启动新会话，以更新旧的终端定位信息。

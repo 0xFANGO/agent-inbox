@@ -15,18 +15,18 @@ Connecting an agent through **All Sessions → Actions → Connect an Agent** in
 
 ## Commands
 
-| Command                  | Arguments and defaults                             | Behavior                                                                                                                     |
-| ------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `help` / `--help` / `-h` | None                                               | Print help without creating a database or log                                                                                |
-| `list`                   | `--json`: boolean flag, off by default             | List up to 100 recent database sessions; does not scan all history                                                           |
-| `jump <agent> <session>` | Two required strings                               | Return to a recorded session; exit nonzero if missing or navigation fails                                                    |
-| `event`                  | See below                                          | Report a state event; may queue an alert for a subscribed session                                                            |
-| `hook <claude\|codex>`   | JSON on stdin                                      | Ignore invalid/unsupported input; log errors and exit 0 to avoid interrupting the agent                                      |
-| `hook codex-notify`      | Final argument is JSON; optional `--then <cmd...>` | Record Codex notify and forward to the existing notification program                                                         |
-| `watch`                  | `--once`: boolean flag, off by default             | Collect subscribed sessions, sync titles, and deliver notifications; loop with about two seconds between passes, or run once |
-| `deliver`                | None                                               | Deliver valid entries from the persistent queue                                                                              |
-| `install <agent...>`     | Source IDs; `--collector` off by default           | Write hooks and optionally install/restart the macOS user collector                                                          |
-| `version`                | None                                               | Print `agent-inbox 1`; 1 is the internal CLI protocol revision, not a release version                                        |
+| Command                  | Arguments and defaults                             | Behavior                                                                                                                                                   |
+| ------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `help` / `--help` / `-h` | None                                               | Print help without creating a database or log                                                                                                              |
+| `list`                   | `--json`: boolean flag, off by default             | List up to 100 recent database sessions; does not scan all history                                                                                         |
+| `jump <agent> <session>` | Two required strings                               | Return to a recorded session; exit nonzero if missing or navigation fails                                                                                  |
+| `event`                  | See below                                          | Report a state event; may auto-subscribe (when configured) and queue an alert for a subscribed session                                                     |
+| `hook <claude\|codex>`   | JSON on stdin                                      | Ignore invalid/unsupported input; log errors and exit 0 to avoid interrupting the agent                                                                    |
+| `hook codex-notify`      | Final argument is JSON; optional `--then <cmd...>` | Record Codex notify and forward to the existing notification program                                                                                       |
+| `watch`                  | `--once`: boolean flag, off by default             | Collect subscribed sessions, prune inactive non-waiting subscriptions, sync titles, and deliver notifications; loop every ~2 seconds, or run a single pass |
+| `deliver`                | None                                               | Deliver valid entries from the persistent queue                                                                                                            |
+| `install <agent...>`     | Source IDs; `--collector` off by default           | Write hooks and optionally install/restart the macOS user collector                                                                                        |
+| `version`                | None                                               | Print `agent-inbox 1`; 1 is the internal CLI protocol revision, not a release version                                                                      |
 
 On SIGINT or SIGTERM, `watch` exits after its current pass. Collection failures are logged; a single-pass exit code does not replace checking the log. Failed deliveries use queued backoff retries.
 
@@ -92,4 +92,4 @@ Paths are read at process startup. Use absolute directories. Missing or unreadab
 | `AGENT_INBOX_CLAUDE_DESKTOP_ROOT` | `~/Library/Application Support/Claude/claude-code-sessions` | Claude desktop metadata                                   |
 | `AGENT_INBOX_SQLITE`              | Prefer `/usr/bin/sqlite3`, then Homebrew/PATH               | SQLite executable; an invalid path causes database errors |
 
-Raycast native preferences own terminal recovery, notifications, and full-text search and are mirrored to `config.json` when a command opens. Raycast itself controls menu-bar visibility. Interface and notification labels are English. An unreadable config uses defaults; handwritten fields do not receive full schema validation, so prefer the interface. See [defaults](../README.md#data-and-preferences).
+Raycast native preferences own terminal recovery, notifications, notification jump confirmation, automatic subscription lifecycle, and full-text search, and are mirrored to `config.json` when a command opens. Raycast itself controls menu-bar visibility. Interface and notification labels are English. An unreadable config uses defaults; preference fields are normalized on read. See [defaults](../README.md#data-and-preferences).

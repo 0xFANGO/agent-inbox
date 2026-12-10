@@ -1,7 +1,8 @@
-import { closeMainWindow, showHUD, showToast, Toast } from "@raycast/api";
+import { Alert, closeMainWindow, confirmAlert, Icon, showHUD, showToast, Toast } from "@raycast/api";
 import { allAdapters, getAdapter } from "../core/adapters";
 import { Store } from "../core/db";
 import { enrichClaudeSessions } from "../core/claude-desktop";
+import { agentHostLabel } from "../core/format";
 import { TitleSynchronizer } from "../core/titles";
 import { Config, Session } from "../core/types";
 import { recoverIdleSessionStates } from "../core/transcript-state";
@@ -47,4 +48,51 @@ export async function jumpBack(session: Session, config: Config): Promise<void> 
     toast.title = "Couldn't jump back";
     toast.message = String((e as Error).message ?? e);
   }
+}
+
+/** Handle notification deeplink launch (`raycast://…/inbox?context={"jump":{…}}`). */
+export async function notificationJump(
+  target: { agent: string; sessionId: string },
+  config: Config,
+  deps: {
+    getSession?: (agent: string, sessionId: string) => Promise<Session | undefined>;
+    enrich?: (session: Session) => Session;
+    confirm?: typeof confirmAlert;
+    toast?: typeof showToast;
+    jump?: (session: Session, config: Config) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const getSession = deps.getSession ?? ((agent, sessionId) => store.get(agent, sessionId));
+  const enrich = deps.enrich ?? ((s) => enrichClaudeSessions([s])[0]);
+  const confirm = deps.confirm ?? confirmAlert;
+  const toast = deps.toast ?? showToast;
+  const jump = deps.jump ?? jumpBack;
+
+  let s: Session;
+  try {
+    const found = await getSession(target.agent, target.sessionId);
+    if (!found) {
+      await toast({ style: Toast.Style.Failure, title: "Session not found" });
+      return;
+    }
+    s = enrich(found);
+  } catch (e) {
+    await toast({
+      style: Toast.Style.Failure,
+      title: "Couldn't jump back",
+      message: String((e as Error).message ?? e),
+    });
+    return;
+  }
+  if (config.confirmNotificationJump) {
+    const ok = await confirm({
+      icon: Icon.ArrowNe,
+      title: "Jump back to " + agentHostLabel(s.agent, s.host) + "?",
+      message: s.title || s.sessionId,
+      primaryAction: { title: "Jump to Session", style: Alert.ActionStyle.Default },
+      dismissAction: { title: "Cancel" },
+    });
+    if (!ok) return;
+  }
+  await jump(s, config);
 }

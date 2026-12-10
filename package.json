@@ -117,6 +117,71 @@
       "default": true
     },
     {
+      "name": "confirmNotificationJump",
+      "title": "Notification Jump",
+      "label": "Ask for confirmation before jumping from a notification",
+      "description": "Jump straight back to the session when clicking a system notification. Enable this to show a confirmation prompt first.",
+      "type": "checkbox",
+      "required": false,
+      "default": false
+    },
+    {
+      "name": "autoSubscribe",
+      "title": "Auto-Subscribe New Sessions",
+      "description": "Automatically subscribe to new local sessions. Open a command after changing this preference to sync hooks and the background collector.",
+      "type": "dropdown",
+      "required": false,
+      "default": "off",
+      "data": [
+        {
+          "title": "Off (Manual)",
+          "value": "off"
+        },
+        {
+          "title": "After First Message",
+          "value": "first_message"
+        },
+        {
+          "title": "On Session Start",
+          "value": "session_start"
+        }
+      ]
+    },
+    {
+      "name": "autoUnsubscribeDays",
+      "title": "Auto-Unsubscribe After Inactivity",
+      "description": "Unsubscribe sessions with no new events for this long. Sessions waiting for input are never auto-unsubscribed; completed sessions auto-archive after 1 day.",
+      "type": "dropdown",
+      "required": false,
+      "default": "3",
+      "data": [
+        {
+          "title": "Never",
+          "value": "0"
+        },
+        {
+          "title": "1 Day",
+          "value": "1"
+        },
+        {
+          "title": "3 Days",
+          "value": "3"
+        },
+        {
+          "title": "7 Days",
+          "value": "7"
+        },
+        {
+          "title": "14 Days",
+          "value": "14"
+        },
+        {
+          "title": "30 Days",
+          "value": "30"
+        }
+      ]
+    },
+    {
       "name": "contentSearchEnabled",
       "title": "Full-Text Search",
       "label": "Index local conversation content",
